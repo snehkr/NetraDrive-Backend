@@ -1,78 +1,97 @@
-from datetime import datetime, timedelta, timezone
-from fastapi.security import OAuth2PasswordRequestForm
 from typing import Annotated
-from jose import JWTError, jwt
-from fastapi import APIRouter, Depends, HTTPException, status, Body, BackgroundTasks
+
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Request, status
+from fastapi.security import OAuth2PasswordRequestForm
+from jose import JWTError
+from pymongo.errors import DuplicateKeyError
+
 from app.auth.auth import (
-    create_access_token,
-    create_refresh_token,
+    create_token,
+    create_token_pair,
+    decode_token,
+    get_current_user,
     get_password_hash,
+    password_fingerprint,
+    user_from_refresh_token,
     verify_password,
-    REFRESH_SECRET_KEY,
-    settings,
 )
 from app.auth.schemas import (
-    ForgotPasswordRequest,
+    ChangePasswordRequest,
+    EmailRequest,
     ResetPasswordRequest,
     Token,
     UserCreate,
 )
-from app.config import settings
 from app.database import user_collection
-from app.models.user import UserBase, UserInDB
+from app.models.user import UserInDB
+from app.services.ws_manager import ws_manager
 from app.services.resend_service import (
     send_reset_password_email,
     send_verification_email,
 )
-from app.utils.exceptions import http_exception, credentials_exception
+from app.utils.exceptions import conflict_exception, credentials_exception
+from app.utils.rate_limit import RateLimiter, client_ip, too_many_requests
 
 router = APIRouter()
 
+VERIFICATION_EXPIRE_MINUTES = 30
+RESET_EXPIRE_MINUTES = 15
 
-# --- Helper to create email verification token ---
-def create_verification_token(email: str):
-    expire = datetime.now(timezone.utc) + timedelta(minutes=30)
-    to_encode = {"sub": email, "type": "verification", "exp": expire}
-    return jwt.encode(to_encode, settings.secret_key, algorithm=settings.algorithm)
+# Only failed logins count, per account and address
+login_failures = RateLimiter(limit=10, window_seconds=300)
+# Emails we send on request, per recipient
+email_requests = RateLimiter(limit=3, window_seconds=900)
 
 
-# --- Helper for Reset Token ---
-def create_reset_token(email: str):
-    expire = datetime.now(timezone.utc) + timedelta(minutes=15)
-    to_encode = {"sub": email, "type": "reset", "exp": expire}
-    return jwt.encode(to_encode, settings.secret_key, algorithm=settings.algorithm)
+async def find_user_by_email(email: str) -> dict | None:
+    # Addresses are stored in lowercase now, but older accounts kept their case
+    return await user_collection.find_one({"email": {"$in": [email, email.lower()]}})
+
+
+def queue_verification_email(background_tasks: BackgroundTasks, user: dict):
+    token = create_token(
+        {"sub": user["email"], "type": "verification"}, VERIFICATION_EXPIRE_MINUTES
+    )
+    background_tasks.add_task(
+        send_verification_email, user["email"], user["username"], token
+    )
+
+
+async def set_password(user_id, username: str, previous_hash: str, new_password: str):
+    """Store a new password and sign out every existing session."""
+    result = await user_collection.update_one(
+        {"_id": user_id, "hashed_password": previous_hash},
+        {
+            "$set": {"hashed_password": await get_password_hash(new_password)},
+            "$inc": {"token_version": 1},
+        },
+    )
+    if not result.matched_count:
+        raise conflict_exception("The password has already changed. Please sign in again.")
+    await ws_manager.revoke(username)
 
 
 @router.post("/signup", status_code=status.HTTP_201_CREATED)
 async def create_user(user: UserCreate, background_tasks: BackgroundTasks):
     # Check if user exists
-    existing_user = await user_collection.find_one({"username": user.username})
-    existing_email = await user_collection.find_one({"email": user.email})
-
-    if existing_user:
-        raise http_exception(status.HTTP_409_CONFLICT, "Username already registered")
-    if existing_email:
-        raise http_exception(status.HTTP_409_CONFLICT, "Email already registered")
-
-    hashed_password = get_password_hash(user.password)
+    if await user_collection.find_one({"username": user.username}):
+        raise conflict_exception("Username already registered")
+    if await find_user_by_email(user.email):
+        raise conflict_exception("Email already registered")
 
     # Create user with is_verified = False
-    user_in_db = UserInDB(
+    user_dict = UserInDB(
         username=user.username,
-        email=user.email,
-        hashed_password=hashed_password,
+        email=user.email.lower(),
+        hashed_password=await get_password_hash(user.password),
         is_verified=False,
-    )
+    ).model_dump(by_alias=True, exclude={"id"})
+    try:
+        await user_collection.insert_one(user_dict)
+    except DuplicateKeyError:  # Two signups at the same moment
+        raise conflict_exception("Username or email already registered")
 
-    user_dict = user_in_db.model_dump(by_alias=True, exclude=["id"])
-    await user_collection.insert_one(user_dict)
-
-    # Generate Token and Send Email
-    verification_token = create_verification_token(user.email)
-    background_tasks.add_task(
-        send_verification_email, user.email, user.username, verification_token
-    )
-
+    queue_verification_email(background_tasks, user_dict)
     return {
         "message": "Registration successful! Please check your email to verify your account."
     }
@@ -82,15 +101,7 @@ async def create_user(user: UserCreate, background_tasks: BackgroundTasks):
 @router.get("/verify-email")
 async def verify_email(token: str):
     try:
-        payload = jwt.decode(
-            token, settings.secret_key, algorithms=[settings.algorithm]
-        )
-        email: str = payload.get("sub")
-        token_type: str = payload.get("type")
-
-        if not email or token_type != "verification":
-            raise HTTPException(status_code=400, detail="Invalid token")
-
+        email = decode_token(token, "verification")["sub"]
     except JWTError:
         raise HTTPException(status_code=400, detail="Invalid or expired token")
 
@@ -102,83 +113,93 @@ async def verify_email(token: str):
         return {"message": "Email already verified. You can login now."}
 
     # Verify the user
-    await user_collection.update_one({"email": email}, {"$set": {"is_verified": True}})
-
+    await user_collection.update_one(
+        {"_id": user["_id"]}, {"$set": {"is_verified": True}}
+    )
     return {"message": "Email verified successfully! You may now login."}
+
+
+# --- RESEND VERIFICATION ---
+@router.post("/resend-verification")
+async def resend_verification(request: EmailRequest, background_tasks: BackgroundTasks):
+    """
+    Sends a fresh verification link. The first one only lasts 30 minutes, and
+    without this an account that missed it could never be used.
+    Always returns 200 to prevent email enumeration.
+    """
+    key = f"verify:{request.email.lower()}"
+    if email_requests.is_limited(key):
+        raise too_many_requests("Too many emails requested. Try again in 15 minutes.")
+    email_requests.hit(key)
+
+    user = await find_user_by_email(request.email)
+    if user and not user.get("is_verified"):
+        queue_verification_email(background_tasks, user)
+    return {"message": "If that account needs verifying, a new link has been sent."}
 
 
 # --- LOGIN & TOKEN GENERATION ---
 @router.post("/token", response_model=Token)
 async def login_for_access_token(
+    request: Request,
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
 ):
+    key = f"{form_data.username}|{client_ip(request)}"
+    if login_failures.is_limited(key):
+        raise too_many_requests("Too many failed attempts. Try again in 5 minutes.")
+
     user = await user_collection.find_one({"username": form_data.username})
 
     # Validate Password
-    if not user or not verify_password(form_data.password, user["hashed_password"]):
-        raise credentials_exception
+    if not user or not await verify_password(
+        form_data.password, user["hashed_password"]
+    ):
+        login_failures.hit(key)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect username or password",
+        )
+    login_failures.reset(key)
 
     # Validate Verification Status
     if not user.get("is_verified", False):
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
+            status_code=status.HTTP_403_FORBIDDEN,
             detail="Email not verified. Please check your inbox.",
         )
 
-    access_token = create_access_token(data={"sub": user["username"]})
-    refresh_token = create_refresh_token(data={"sub": user["username"]})
-
-    return {
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "token_type": "bearer",
-    }
+    return create_token_pair(user)
 
 
 @router.post("/refresh_token", response_model=Token)
 async def refresh_access_token(refresh_token: Annotated[str, Body(embed=True)]):
-    try:
-        payload = jwt.decode(
-            refresh_token, REFRESH_SECRET_KEY, algorithms=[settings.algorithm]
-        )
-        username: str | None = payload.get("sub")
-        if username is None:
-            raise credentials_exception
-    except JWTError:
-        raise credentials_exception
-
-    user = await user_collection.find_one({"username": username})
-    if user is None:
-        raise credentials_exception
-
-    new_access_token = create_access_token(data={"sub": username})
-    new_refresh_token = create_refresh_token(data={"sub": username})
-
-    return {
-        "access_token": new_access_token,
-        "refresh_token": new_refresh_token,
-        "token_type": "bearer",
-    }
+    return create_token_pair(await user_from_refresh_token(refresh_token))
 
 
 # --- FORGOT PASSWORD ---
 @router.post("/forgot-password", status_code=status.HTTP_200_OK)
-async def forgot_password(
-    request: ForgotPasswordRequest, background_tasks: BackgroundTasks
-):
+async def forgot_password(request: EmailRequest, background_tasks: BackgroundTasks):
     """
     Initiates the password reset process.
     Always returns 200 to prevent email enumeration.
     """
-    user = await user_collection.find_one({"email": request.email})
+    key = f"reset:{request.email.lower()}"
+    if email_requests.is_limited(key):
+        raise too_many_requests("Too many emails requested. Try again in 15 minutes.")
+    email_requests.hit(key)
 
+    user = await find_user_by_email(request.email)
     if user:
-        # Generate a specific reset token
-        token = create_reset_token(request.email)
-
-        # Send email in background
+        token = create_token(
+            {
+                "sub": user["email"],
+                "type": "reset",
+                "pwd": password_fingerprint(user["hashed_password"]),
+            },
+            RESET_EXPIRE_MINUTES,
+        )
         background_tasks.add_task(
-            send_reset_password_email, request.email, user["username"], token
+            send_reset_password_email, user["email"], user["username"], token
         )
 
     return {"message": "If that email exists, a password reset link has been sent."}
@@ -191,29 +212,33 @@ async def reset_password(request: ResetPasswordRequest):
     Verifies the token and updates the user's password.
     """
     try:
-        # Decode and validate token
-        payload = jwt.decode(
-            request.token, settings.secret_key, algorithms=[settings.algorithm]
-        )
-        email: str = payload.get("sub")
-        token_type: str = payload.get("type")
-
-        if not email or token_type != "reset":
-            raise HTTPException(status_code=400, detail="Invalid token type")
-
+        payload = decode_token(request.token, "reset")
     except JWTError:
         raise HTTPException(status_code=400, detail="Invalid or expired token")
 
-    # Verify user exists
-    user = await user_collection.find_one({"email": email})
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+    user = await user_collection.find_one({"email": payload["sub"]})
+    # The fingerprint stops matching once the password changes, so a link that
+    # leaks from an inbox or browser history can't be used a second time.
+    if not user or payload.get("pwd") != password_fingerprint(user["hashed_password"]):
+        raise HTTPException(status_code=400, detail="Invalid or expired token")
 
-    # Hash new password and update DB
-    new_hashed_password = get_password_hash(request.new_password)
-
-    await user_collection.update_one(
-        {"email": email}, {"$set": {"hashed_password": new_hashed_password}}
-    )
-
+    await set_password(user["_id"], user["username"], user["hashed_password"], request.new_password)
     return {"message": "Password has been reset successfully. You can now login."}
+
+
+# --- CHANGE PASSWORD ---
+@router.post("/change-password", response_model=Token)
+async def change_password(
+    request: ChangePasswordRequest,
+    current_user: Annotated[UserInDB, Depends(get_current_user)],
+):
+    """Changes the password and returns new tokens; other sessions are signed out."""
+    if not await verify_password(
+        request.current_password, current_user.hashed_password
+    ):
+        raise HTTPException(status_code=400, detail="Your current password is wrong")
+    await set_password(current_user.id, current_user.username, current_user.hashed_password, request.new_password)
+    user = await user_collection.find_one({"_id": current_user.id})
+    if user is None:
+        raise credentials_exception
+    return create_token_pair(user)

@@ -1,20 +1,33 @@
 from datetime import datetime
+from html import escape
 from fastapi_mail import FastMail, MessageSchema, ConnectionConfig, MessageType
 from pydantic import EmailStr
 from app.config import settings
 
-# Configuration for Gmail SMTP
-conf = ConnectionConfig(
-    MAIL_USERNAME=settings.mail_username,
-    MAIL_PASSWORD=settings.mail_password,
-    MAIL_FROM=settings.mail_from,
-    MAIL_PORT=settings.mail_port,
-    MAIL_SERVER=settings.mail_server,
-    MAIL_STARTTLS=True,
-    MAIL_SSL_TLS=False,
-    USE_CREDENTIALS=True,
-    VALIDATE_CERTS=True,
-)
+
+def _get_mailer() -> FastMail:
+    if not all(
+        (
+            settings.mail_username,
+            settings.mail_password,
+            settings.mail_from,
+            settings.mail_port,
+            settings.mail_server,
+        )
+    ):
+        raise RuntimeError("SMTP mail settings are not configured.")
+    conf = ConnectionConfig(
+        MAIL_USERNAME=settings.mail_username,
+        MAIL_PASSWORD=settings.mail_password,
+        MAIL_FROM=settings.mail_from,
+        MAIL_PORT=settings.mail_port,
+        MAIL_SERVER=settings.mail_server,
+        MAIL_STARTTLS=True,
+        MAIL_SSL_TLS=False,
+        USE_CREDENTIALS=True,
+        VALIDATE_CERTS=True,
+    )
+    return FastMail(conf)
 
 
 # --- SEND VERIFICATION EMAIL ---
@@ -22,7 +35,7 @@ async def send_verification_email(email: EmailStr, username: str, token: str):
     """
     Sends a verification email with a link to verify the account.
     """
-    verification_link = f"{settings.base_url}/#/verify-email?token={token}"
+    verification_link = f"{settings.base_url.rstrip('/')}/#/verify-email?token={token}"
 
     html = f"""
     <!DOCTYPE html>
@@ -50,7 +63,7 @@ async def send_verification_email(email: EmailStr, username: str, token: str):
                 <td style="padding:32px 24px; color:#333333;">
 
                   <h2 style="margin-top:0; font-size:20px;">
-                    Welcome, {username} 👋
+                    Welcome, {escape(username)} 👋
                   </h2>
 
                   <p style="font-size:15px; line-height:1.6; margin-bottom:24px;">
@@ -118,7 +131,7 @@ async def send_verification_email(email: EmailStr, username: str, token: str):
         subtype=MessageType.html,
     )
 
-    fm = FastMail(conf)
+    fm = _get_mailer()
     await fm.send_message(message)
 
 
@@ -128,7 +141,7 @@ async def send_reset_password_email(email: EmailStr, username: str, token: str):
     Sends an email with a link to reset the password.
     """
     # Assuming your frontend handles the reset page at /reset-password?token=...
-    reset_link = f"{settings.base_url}/#/reset-password?token={token}"
+    reset_link = f"{settings.base_url.rstrip('/')}/#/reset-password?token={token}"
 
     html = f"""
     <!DOCTYPE html>
@@ -161,7 +174,7 @@ async def send_reset_password_email(email: EmailStr, username: str, token: str):
                   </h2>
 
                   <p style="font-size:15px; line-height:1.6;">
-                    Hello <strong>{username}</strong>,
+                    Hello <strong>{escape(username)}</strong>,
                   </p>
 
                   <p style="font-size:15px; line-height:1.6; margin-bottom:24px;">
@@ -234,5 +247,5 @@ async def send_reset_password_email(email: EmailStr, username: str, token: str):
         subtype=MessageType.html,
     )
 
-    fm = FastMail(conf)
+    fm = _get_mailer()
     await fm.send_message(message)

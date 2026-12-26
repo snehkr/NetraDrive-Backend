@@ -2,8 +2,9 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from app.auth.auth import get_current_user
-from app.models.user import UserInDB
+from app.config import settings
 from app.database import file_collection
+from app.models.user import UserBase, UserInDB
 
 router = APIRouter()
 
@@ -12,33 +13,64 @@ class StorageUsage(BaseModel):
     """Pydantic model for the storage usage response."""
 
     total_usage_bytes: int
+    bin_bytes: int
+    file_count: int
+    # Bytes per kind of file; the values add up to total_usage_bytes
+    by_category: dict[str, int]
+    # Limits the web app needs to know about
+    max_upload_bytes: int
+    bin_retention_days: int
+
+
+def category_of(mime_type: str) -> str:
+    major = mime_type.split("/")[0]
+    if major in ("image", "video", "audio"):
+        return major
+    if any(w in mime_type for w in ("zip", "rar", "7z", "tar", "compressed")):
+        return "archive"
+    if major == "text" or any(
+        w in mime_type
+        for w in ("pdf", "document", "msword", "sheet", "excel", "presentation",
+                  "powerpoint", "json", "rtf", "epub")
+    ):
+        return "document"
+    return "other"
+
+
+@router.get("/me", response_model=UserBase)
+async def get_me(current_user: UserInDB = Depends(get_current_user)):
+    return current_user
 
 
 @router.get("/me/storage", response_model=StorageUsage)
 async def get_user_storage_usage(current_user: UserInDB = Depends(get_current_user)):
     """
-    Calculates the total storage space used by all of a user's files
-    by querying the file_collection directly.
+    Calculates the storage space used by all of a user's files, the bin included.
     """
-    # Define an aggregation pipeline to sum the sizes of all files for a user.
-    pipeline = [
-        {
-            # Match all documents belonging to the current user.
-            "$match": {"owner_id": current_user.id}
-        },
-        {
-            # Group the matched documents and calculate the sum of the 'size' field.
-            "$group": {
-                "_id": None,  # Group all matched documents into a single result
-                "total_size": {"$sum": "$size"},
-            }
-        },
-    ]
+    groups = await file_collection.aggregate(
+        [
+            {"$match": {"owner_id": current_user.id}},
+            {
+                "$group": {
+                    "_id": {"mime": "$mime_type", "deleted": "$is_deleted"},
+                    "bytes": {"$sum": "$size"},
+                    "count": {"$sum": 1},
+                }
+            },
+        ]
+    ).to_list(None)
 
-    # Execute the aggregation query on the file_collection.
-    result = await file_collection.aggregate(pipeline).to_list(1)
+    by_category = dict.fromkeys(
+        ("image", "video", "audio", "document", "archive", "other"), 0
+    )
+    for group in groups:
+        by_category[category_of(group["_id"].get("mime") or "")] += group["bytes"]
 
-    # If the user has files, the result will contain the total size. Otherwise, it's 0.
-    total_usage = result[0]["total_size"] if result else 0
-
-    return {"total_usage_bytes": total_usage}
+    return StorageUsage(
+        total_usage_bytes=sum(g["bytes"] for g in groups),
+        bin_bytes=sum(g["bytes"] for g in groups if g["_id"].get("deleted")),
+        file_count=sum(g["count"] for g in groups),
+        by_category=by_category,
+        max_upload_bytes=settings.max_upload_bytes,
+        bin_retention_days=settings.bin_retention_days,
+    )

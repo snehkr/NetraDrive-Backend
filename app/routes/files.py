@@ -1,10 +1,9 @@
 import hashlib
 import os
 import uuid
-import aiofiles
-import mimetypes
-from datetime import datetime
 from typing import List, Optional
+
+import aiofiles
 from bson import ObjectId
 from fastapi import (
     APIRouter,
@@ -13,36 +12,60 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
-    UploadFile,
-    status,
     Response,
+    UploadFile,
 )
-from fastapi.responses import StreamingResponse
+from jose import JWTError
 
-from app.auth.auth import get_current_user
+from app.auth.auth import create_token, decode_token, get_current_user
+from app.config import settings
 from app.database import file_collection
-from app.models.file import FileInDB
+from app.models.file import FileInDB, SignedLink
 from app.models.user import UserInDB
-from app.services.folder_service import check_folder_ownership, propagate_size_change
-from app.services.telegram_service import telegram_service
-from app.utils.exceptions import forbidden_exception, not_found_exception
+from app.services.mutations import locked_user
+from app.services import thumbnail_service
+from app.services.folder_service import (
+    check_folder_ownership,
+    is_live_folder,
+    propagate_size_change,
+)
+from app.services.storage_service import (
+    StorageError,
+    delete_file_permanently,
+    duplicate_message,
+    guess_mime_type,
+    list_bin,
+    store_file,
+)
+from app.services.streaming import stream_response
+from app.services.transfer_manager import TransferCancelled, transfer_manager
+from app.utils.exceptions import (
+    conflict_exception,
+    credentials_exception,
+    forbidden_exception,
+    http_exception,
+    not_found_exception,
+)
+from app.utils.filenames import clean_filename
+from app.utils.time_utils import utcnow
 
 router = APIRouter()
 TEMP_DIR = "temp_uploads"
 os.makedirs(TEMP_DIR, exist_ok=True)
 
-# Define the file size limit in bytes
-MAX_FILE_SIZE_BYTES = int(1.5 * 1024 * 1024 * 1024)
+
+async def get_owned_file(file_id: str, user: UserInDB) -> dict:
+    file_doc = await file_collection.find_one({"_id": ObjectId(file_id)})
+    if not file_doc:
+        raise not_found_exception("File not found")
+    if file_doc["owner_id"] != user.id:
+        raise forbidden_exception("You do not own this file")
+    return file_doc
 
 
-# Compute the hash of the uploaded file
-def compute_file_hash(file_path: str) -> str:
-    """Compute SHA256 hash of a file in chunks."""
-    sha256 = hashlib.sha256()
-    with open(file_path, "rb") as f:
-        for chunk in iter(lambda: f.read(8192), b""):
-            sha256.update(chunk)
-    return sha256.hexdigest()
+def too_large() -> HTTPException:
+    limit = settings.max_upload_bytes / 1024**3
+    return http_exception(413, f"File size exceeds the limit of {limit:.1f} GB.")
 
 
 # Upload file
@@ -50,82 +73,74 @@ def compute_file_hash(file_path: str) -> str:
 async def upload_file(
     file: UploadFile = File(...),
     folder_id: Optional[str] = None,
+    task_id: Optional[uuid.UUID] = Query(
+        None,
+        description="Id to follow and cancel this upload with under /tasks. "
+        "Generated when left out.",
+    ),
     current_user: UserInDB = Depends(get_current_user),
 ):
-    # Check file size
-    if file.size > MAX_FILE_SIZE_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"File size exceeds the limit of {MAX_FILE_SIZE_BYTES / (1024**3):.1f} GB.",
-        )
+    if file.size is not None and file.size > settings.max_upload_bytes:
+        raise too_large()
 
     # Verify folder ownership if folder_id is provided
+    folder_id = None if folder_id in (None, "", "root") else folder_id
     if folder_id:
-        await check_folder_ownership(folder_id, current_user.id)
+        await check_folder_ownership(folder_id, current_user.id, allow_deleted=False)
 
-    # Temporary file path
-    file_path = os.path.join(TEMP_DIR, f"{uuid.uuid4()}-{file.filename}")
+    if str(task_id) in transfer_manager.tasks:
+        raise conflict_exception("This upload id is already in use")
+
+    name = clean_filename(file.filename)
+    # Registered before the slow parts, so that it can be cancelled in any phase
+    transfer_id = transfer_manager.start_task(
+        name, current_user.username, str(task_id) if task_id else None
+    )
+    # The client's name never becomes part of a path on this machine
+    file_path = os.path.join(TEMP_DIR, uuid.uuid4().hex)
 
     try:
         # Write file to disk and compute SHA256 hash in one pass
         hash_sha256 = hashlib.sha256()
+        size = 0
         async with aiofiles.open(file_path, "wb") as out_file:
             while chunk := await file.read(1024 * 1024):  # 1MB chunks
+                size += len(chunk)
+                if size > settings.max_upload_bytes:
+                    raise too_large()
                 await out_file.write(chunk)
                 hash_sha256.update(chunk)
+        if size == 0:
+            raise http_exception(400, "Empty files can't be stored.")
+
         file_hash = hash_sha256.hexdigest()
+        if reason := await duplicate_message(file_hash, current_user.id):
+            raise conflict_exception(reason)
+        transfer_manager.check_cancelled(transfer_id)
 
-        # Duplicate check by hash
-        existing_file = await file_collection.find_one(
-            {"hash": file_hash, "owner_id": current_user.id}
+        document = await store_file(
+            file_path,
+            name,
+            guess_mime_type(file.content_type, name),
+            file_hash,
+            size,
+            folder_id,
+            current_user,
+            transfer_id,
         )
-        if existing_file:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="This file already exists in your storage (same content).",
-            )
+        return FileInDB(**document)
 
-        # Detect MIME type
-        actual_mime_type = file.content_type
-        if not actual_mime_type or actual_mime_type == "application/octet-stream":
-            actual_mime_type, _ = mimetypes.guess_type(file.filename)
-            actual_mime_type = actual_mime_type or "application/octet-stream"
-
-        actual_file_size = os.path.getsize(file_path)
-
-        # Upload file to Telegram
-        tg_response = await telegram_service.upload_file(
-            file_path, file.filename, current_user.username
-        )
-
-        # Check Telegram upload response
-        if tg_response.get("status") == "failed":
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Telegram upload failed: {tg_response.get('error')}",
-            )
-
-        # Save metadata to DB
-        file_metadata = FileInDB(
-            name=file.filename,
-            mime_type=actual_mime_type,
-            hash=file_hash,
-            size=actual_file_size,
-            folder_id=folder_id,
-            owner_id=current_user.id,
-            tg_chat_id=tg_response["result"]["chat_id"],
-            tg_message_id=tg_response["result"]["message_id"],
-        )
-        file_dict = file_metadata.model_dump(by_alias=True, exclude=["id"])
-        result = await file_collection.insert_one(file_dict)
-        created_file = await file_collection.find_one({"_id": result.inserted_id})
-
-        # Propagate size change to parent folders
-        if folder_id:
-            await propagate_size_change(folder_id, actual_file_size, current_user.id)
-
-        return FileInDB(**created_file)
-
+    except TransferCancelled:
+        await transfer_manager.finish_task(transfer_id, "cancelled")
+        raise conflict_exception("Upload cancelled")
+    except StorageError as e:
+        raise http_exception(502, f"Telegram upload failed: {e}")
+    except HTTPException as e:
+        await transfer_manager.finish_task(transfer_id, "failed", e.detail)
+        raise
+    except Exception:
+        await transfer_manager.finish_task(transfer_id, "failed", "Server error")
+        raise
     finally:
         # Ensure temporary file is always removed
         if os.path.exists(file_path):
@@ -138,135 +153,149 @@ async def list_files(
     folder_id: Optional[str] = Query(
         None, description="ID of the folder to list files from. Root if null."
     ),
-    include_deleted: bool = False,
-    is_starred: bool = False,
+    include_deleted: bool = Query(
+        False, description="List the bin instead of a folder."
+    ),
+    is_starred: bool = Query(
+        False, description="List starred files from every folder."
+    ),
     current_user: UserInDB = Depends(get_current_user),
 ):
-    query = {"owner_id": current_user.id}
-
     if include_deleted:
-        # If including deleted, ignore folder_id filter to show all deleted
-        query["is_deleted"] = True
-    else:
-        # Only filter by folder_id when not including deleted
-        if folder_id == "root" or folder_id is None or folder_id == "":
-            query["folder_id"] = None
-        else:
-            query["folder_id"] = folder_id
-        query["is_deleted"] = False
+        _, files = await list_bin(current_user.id)
+        return [f for f in files if f.get("is_starred") or not is_starred]
 
+    query = {"owner_id": current_user.id, "is_deleted": False}
     if is_starred:
         query["is_starred"] = True
+    else:
+        query["folder_id"] = None if folder_id in (None, "", "root") else folder_id
+    return await file_collection.find(query).to_list(None)
 
-    files = await file_collection.find(query).to_list(1000)
-    return [FileInDB(**f) for f in files]
+
+# Recently added files
+@router.get("/recent", response_model=List[FileInDB])
+async def list_recent_files(
+    limit: int = Query(50, ge=1, le=200),
+    current_user: UserInDB = Depends(get_current_user),
+):
+    cursor = file_collection.find({"owner_id": current_user.id, "is_deleted": False})
+    return await cursor.sort("created_at", -1).limit(limit).to_list(limit)
 
 
 # Download file
 @router.get("/{file_id}/download")
+@router.head("/{file_id}/download", include_in_schema=False)
 async def download_file(
     file_id: str, request: Request, current_user: UserInDB = Depends(get_current_user)
 ):
-    file_doc = await file_collection.find_one({"_id": ObjectId(file_id)})
+    file_doc = await get_owned_file(file_id, current_user)
+    return await stream_response(file_doc, request, "attachment")
+
+
+# Create a signed URL
+@router.post("/{file_id}/link", response_model=SignedLink)
+async def create_signed_link(
+    file_id: str,
+    download: bool = False,
+    current_user: UserInDB = Depends(get_current_user),
+):
+    """
+    A private, short-lived URL for `<video>`, `<img>` and native downloads,
+    which can't send an Authorization header.
+    """
+    file_doc = await get_owned_file(file_id, current_user)
+    token = create_token(
+        {
+            "sub": str(file_doc["_id"]),
+            "type": "stream",
+            "uid": str(current_user.id),
+            "dl": download,
+        },
+        settings.stream_token_expire_minutes,
+    )
+    return SignedLink(
+        path=f"/api/v1/files/{file_doc['_id']}/stream?token={token}",
+        expires_in=settings.stream_token_expire_minutes * 60,
+    )
+
+
+# Open a signed URL
+@router.get("/{file_id}/stream")
+@router.head("/{file_id}/stream", include_in_schema=False)
+async def stream_file(file_id: str, token: str, request: Request):
+    try:
+        claims = decode_token(token, "stream")
+    except JWTError:
+        raise credentials_exception
+    if claims["sub"] != file_id:
+        raise credentials_exception
+    file_doc = await file_collection.find_one(
+        {"_id": ObjectId(file_id), "owner_id": ObjectId(claims.get("uid"))}
+    )
     if not file_doc:
         raise not_found_exception("File not found")
-    if file_doc["owner_id"] != current_user.id:
-        raise forbidden_exception("You do not own this file")
+    disposition = "attachment" if claims.get("dl") else "inline"
+    return await stream_response(file_doc, request, disposition)
 
-    # Handle Range header for partial content
-    file_size = file_doc["size"]
-    range_header = request.headers.get("range")
-    start_byte = 0
-    end_byte = file_size - 1
-    status_code = 200
 
-    if range_header:
-        try:
-            unit, ranges = range_header.split("=")
-            if unit == "bytes":
-                start_str, end_str = ranges.split("-")
-                start_byte = int(start_str) if start_str else 0
-                end_byte = int(end_str) if end_str else file_size - 1
-                if start_byte >= file_size:
-                    return Response(
-                        status_code=416,
-                        headers={"Content-Range": f"bytes */{file_size}"},
-                    )
-                status_code = 206
-        except:
-            pass
-
-    content_length = end_byte - start_byte + 1
-    headers = {
-        "Content-Disposition": f'attachment; filename="{file_doc["name"]}"',
-        "Content-Length": str(content_length),
-        "Content-Range": f"bytes {start_byte}-{end_byte}/{file_size}",
-        "Accept-Ranges": "bytes",
-    }
-
-    return StreamingResponse(
-        telegram_service.stream_file(
-            file_doc["tg_message_id"], file_size, start_byte, end_byte
-        ),
-        status_code=status_code,
-        media_type=file_doc["mime_type"],
-        headers=headers,
+# Small preview image
+@router.get("/{file_id}/thumbnail")
+async def get_thumbnail(
+    file_id: str, current_user: UserInDB = Depends(get_current_user)
+):
+    file_doc = await get_owned_file(file_id, current_user)
+    try:
+        data = await thumbnail_service.get_thumbnail(file_doc)
+    except Exception:
+        raise http_exception(502, "The storage backend is not responding. Try again.")
+    if not data:
+        raise not_found_exception("This file has no thumbnail")
+    return Response(
+        bytes(data),
+        media_type="image/webp",
+        headers={"Cache-Control": "private, max-age=604800, immutable"},
     )
 
 
 # Move file to bin
 @router.put("/{file_id}/bin")
 async def move_file_to_bin(
-    file_id: str, current_user: UserInDB = Depends(get_current_user)
+    file_id: str, current_user: UserInDB = Depends(locked_user)
 ):
-    # Simple soft delete, just mark the flag
-    await file_collection.update_one(
-        {"_id": ObjectId(file_id), "owner_id": current_user.id},
-        {"$set": {"is_deleted": True, "deleted_at": datetime.utcnow()}},
-    )
+    file_doc = await get_owned_file(file_id, current_user)
+    if not file_doc.get("is_deleted"):
+        await file_collection.update_one(
+            {"_id": file_doc["_id"]},
+            {"$set": {"is_deleted": True, "deleted_at": utcnow()}},
+        )
     return {"message": "File moved to bin"}
 
 
 # Restore file from bin
 @router.put("/{file_id}/restore")
 async def restore_file_from_bin(
-    file_id: str, current_user: UserInDB = Depends(get_current_user)
+    file_id: str, current_user: UserInDB = Depends(locked_user)
 ):
-    await file_collection.update_one(
-        {"_id": ObjectId(file_id), "owner_id": current_user.id},
-        {"$set": {"is_deleted": False, "deleted_at": None}},
-    )
+    file_doc = await get_owned_file(file_id, current_user)
+    if file_doc.get("delete_pending"):
+        raise conflict_exception("Deletion was interrupted. Retry deletion before continuing.")
+    update = {"is_deleted": False, "deleted_at": None}
+    folder_id = file_doc.get("folder_id")
+    moved_to_root = not await is_live_folder(folder_id, current_user.id)
+    if moved_to_root:  # Its folder is gone; don't restore it to nowhere
+        update["folder_id"] = None
+    await file_collection.update_one({"_id": file_doc["_id"]}, {"$set": update})
+    if moved_to_root:
+        await propagate_size_change(folder_id, -file_doc["size"], current_user.id)
+        return {"message": "File restored to My Drive"}
     return {"message": "File restored"}
 
 
 @router.delete("/{file_id}")
 async def permanently_delete_file(
-    file_id: str, current_user: UserInDB = Depends(get_current_user)
+    file_id: str, current_user: UserInDB = Depends(locked_user)
 ):
-    # Find the user's file document first
-    file_doc = await file_collection.find_one(
-        {"_id": ObjectId(file_id), "owner_id": current_user.id}
-    )
-    if not file_doc:
-        raise not_found_exception("File not found or you do not have permission")
-
-    # Propagate size change to parent folders
-    if file_doc.get("folder_id"):
-        # We subtract the size (negative value)
-        await propagate_size_change(
-            file_doc["folder_id"], -file_doc["size"], current_user.id
-        )
-
-    message_id = file_doc.get("tg_message_id")
-
-    # Attempt Telegram deletion first
-    if message_id:
-        try:
-            await telegram_service.delete_messages([message_id])
-        except Exception as e:
-            return {"message": "Failed to delete file from Telegram. File not deleted."}
-
-    # Only now delete the MongoDB document
-    await file_collection.delete_one({"_id": ObjectId(file_id)})
-
+    file_doc = await get_owned_file(file_id, current_user)
+    await delete_file_permanently(file_doc, current_user.id)
     return {"message": "File permanently deleted"}

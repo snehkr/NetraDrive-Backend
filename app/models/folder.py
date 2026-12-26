@@ -1,8 +1,17 @@
 from datetime import datetime
-from pydantic import BaseModel, ConfigDict, Field
-from typing import List, Optional
+from typing import Annotated, List, Optional
+
 from bson import ObjectId
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from app.utils.time_utils import utcnow
+
 from .user import PyObjectId
+
+# A name as typed by a user: trimmed, never blank, never absurdly long
+ItemName = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)
+]
 
 
 class FolderBase(BaseModel):
@@ -10,22 +19,23 @@ class FolderBase(BaseModel):
     parent_id: Optional[str] = None
 
 
-class FolderCreate(FolderBase):
-    pass
+class FolderCreate(BaseModel):
+    name: ItemName
+    parent_id: Optional[str] = None
 
 
 class FolderInDB(FolderBase):
     id: PyObjectId = Field(default_factory=PyObjectId, alias="_id")
     size: Optional[int] = 0
     owner_id: PyObjectId
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=utcnow)
     is_deleted: bool = False
     is_starred: bool = False
     deleted_at: Optional[datetime] = None
 
-    class Config:
-        json_encoders = {ObjectId: str}
-        arbitrary_types_allowed = True
+    model_config = ConfigDict(
+        arbitrary_types_allowed=True, json_encoders={ObjectId: str}
+    )
 
 
 class FolderTree(BaseModel):

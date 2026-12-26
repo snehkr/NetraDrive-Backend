@@ -1,7 +1,13 @@
 # generate_session.py
-from pyrogram import Client
+import asyncio
 import os
+
 from dotenv import load_dotenv
+
+# Pyrogram expects an event loop at import; Python 3.14+ no longer makes one
+asyncio.set_event_loop(asyncio.new_event_loop())
+
+from pyrogram import Client  # noqa: E402
 
 load_dotenv()
 

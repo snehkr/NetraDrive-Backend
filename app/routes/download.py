@@ -1,161 +1,169 @@
 import hashlib
+import logging
+import os
 import time
 import uuid
-import os
+from typing import Optional
+
 import aiofiles
 import httpx
-import magic
-import mimetypes
-from typing import Optional
-from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
-from urllib.parse import urlparse
-from app.services.folder_service import propagate_size_change
-from app.utils.format_utils import format_bytes, format_eta
-from app.auth.auth import get_current_user
-from app.models.file import FileInDB, URLUploadRequest, UploadJob, URLUploadResponse
-from app.models.user import UserInDB
-from app.database import file_collection, upload_job_collection
-from app.services.telegram_service import telegram_service
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 
+from app.auth.auth import get_current_user
+from app.config import settings
+from app.database import upload_job_collection
+from app.models.file import UploadJob, URLUploadRequest, URLUploadResponse
+from app.models.user import UserInDB
+from app.services.folder_service import check_folder_ownership, is_live_folder
+from app.services.storage_service import (
+    duplicate_message,
+    guess_mime_type,
+    store_file,
+)
+from app.services.transfer_manager import TransferCancelled, transfer_manager
+from app.services.url_download import (
+    UnsafeURLError,
+    filename_for,
+    open_url,
+    resolve_public_addresses,
+)
+from app.utils.format_utils import format_bytes, format_eta
+from app.utils.time_utils import utcnow
+
+try:
+    import magic
+except ImportError:  # Needs the native libmagic, which Windows doesn't have
+    magic = None
+
+logger = logging.getLogger(__name__)
 router = APIRouter()
 TEMP_DOWNLOAD_DIR = "temp_downloads"
 os.makedirs(TEMP_DOWNLOAD_DIR, exist_ok=True)
 
 
+async def update_job(job_id: str, **fields):
+    await upload_job_collection.update_one(
+        {"job_id": job_id}, {"$set": {**fields, "updated_at": utcnow()}}
+    )
+
+
+def detect_mime_type(path: str, declared: Optional[str], name: str) -> str:
+    if magic:
+        try:
+            return magic.from_file(path, mime=True)
+        except Exception as e:
+            logger.info("libmagic failed: %s", e)
+    return guess_mime_type(declared, name)
+
+
 # ---------------------------------------------------------------------------
-# The Core Background Worker Function (Simplified)
+# The Core Background Worker Function
 # ---------------------------------------------------------------------------
+async def download_to_disk(url: str, path: str, job_id: str):
+    """Fetch the URL, reporting progress. Returns (name, declared type, hash, size)."""
+    limit = settings.max_upload_bytes
+    too_large = f"The file is larger than the {format_bytes(limit)} limit."
+    hash_sha256 = hashlib.sha256()
+    received = 0
+
+    async with open_url(url) as response:
+        name = filename_for(url, response.headers)
+        transfer_manager.tasks[job_id]["file_name"] = name
+        raw_length = response.headers.get("Content-Length", "").strip()
+        try:
+            total = int(raw_length) if raw_length else 0
+        except ValueError:
+            total = 0
+        if total < 0:
+            total = 0
+        if total > limit:
+            raise ValueError(too_large)
+        await update_job(
+            job_id,
+            status="downloading",
+            file_name=name,
+            total_bytes=total or None,
+            total_friendly=format_bytes(total) if total else None,
+        )
+
+        start_time = last_update = time.time()
+        async with aiofiles.open(path, "wb") as out_file:
+            async for chunk in response.aiter_bytes():
+                transfer_manager.check_cancelled(job_id)
+                received += len(chunk)
+                if received > limit:  # Content-Length may be absent or a lie
+                    raise ValueError(too_large)
+                await out_file.write(chunk)
+                hash_sha256.update(chunk)
+                await transfer_manager.update_progress(job_id, received, total)
+
+                # --- Progress Calculation and DB Update (once per second) ---
+                now = time.time()
+                if now - last_update >= 1:
+                    last_update = now
+                    speed = received / (now - start_time)
+                    eta = max(total - received, 0) / speed if total else None
+                    await update_job(
+                        job_id,
+                        transferred_bytes=received,
+                        progress_percent=received / total * 100 if total else 0,
+                        eta_seconds=round(eta) if eta is not None else None,
+                        eta_friendly=format_eta(eta) if eta is not None else None,
+                    )
+
+    if received == 0:
+        raise ValueError("The link returned an empty file.")
+    return name, response.headers.get("content-type"), hash_sha256.hexdigest(), received
+
+
 async def process_url_download(
-    url: str, job_id: str, owner_id: str, username: str, folder_id: Optional[str] = None
+    url: str, job_id: str, owner: UserInDB, folder_id: Optional[str] = None
 ):
     """
-    Downloads a file in the background, updating the DB with download progress.
+    Downloads a file in the background and stores it. The job shows up as one
+    transfer that first downloads and then uploads.
     """
-    try:
-        parsed_url = urlparse(url)
-        filename = os.path.basename(parsed_url.path) or f"{uuid.uuid4()}.file"
-    except Exception:
-        filename = f"{uuid.uuid4()}.file"
-
-    file_path = os.path.join(TEMP_DOWNLOAD_DIR, f"{uuid.uuid4()}-{filename}")
+    file_path = os.path.join(TEMP_DOWNLOAD_DIR, uuid.uuid4().hex)
 
     try:
-        # --- Download Phase with Progress Tracking ---
-        hash_sha256 = hashlib.sha256()
-        downloaded_bytes = 0
-        last_update_time = time.time()
-        start_time = last_update_time
-
-        async with httpx.AsyncClient(follow_redirects=True, timeout=300.0) as client:
-            async with client.stream("GET", url) as response:
-                response.raise_for_status()
-                total_size = int(response.headers.get("Content-Length", 0))
-
-                async with aiofiles.open(file_path, "wb") as out_file:
-                    async for chunk in response.aiter_bytes():
-                        await out_file.write(chunk)
-                        hash_sha256.update(chunk)
-                        downloaded_bytes += len(chunk)
-
-                        # --- Progress Calculation and DB Update (once per second) ---
-                        current_time = time.time()
-                        if current_time - last_update_time >= 1:
-                            elapsed_time = current_time - start_time
-                            speed_bps = (
-                                downloaded_bytes / elapsed_time
-                                if elapsed_time > 0
-                                else 0
-                            )
-                            eta_seconds = (
-                                ((total_size - downloaded_bytes) / speed_bps)
-                                if speed_bps > 0
-                                else None
-                            )
-
-                            progress_data = {
-                                "status": "downloading",
-                                "transferred_bytes": downloaded_bytes,
-                                "total_bytes": total_size,
-                                "total_friendly": (
-                                    format_bytes(total_size) if total_size else None
-                                ),
-                                "progress_percent": (
-                                    (downloaded_bytes / total_size * 100)
-                                    if total_size
-                                    else 0
-                                ),
-                                "eta_seconds": (
-                                    round(eta_seconds)
-                                    if eta_seconds is not None
-                                    else None
-                                ),
-                                "eta_friendly": (
-                                    format_eta(eta_seconds)
-                                    if eta_seconds is not None
-                                    else None
-                                ),
-                                "updated_at": datetime.utcnow(),
-                            }
-                            await upload_job_collection.update_one(
-                                {"job_id": job_id}, {"$set": progress_data}
-                            )
-                            last_update_time = current_time
-
-        # --- Post-Download Processing ---
-        await upload_job_collection.update_one(
-            {"job_id": job_id},
-            {"$set": {"status": "processing", "progress_percent": 100}},
+        transfer_manager.check_cancelled(job_id)
+        await transfer_manager.begin_phase(job_id, "downloading")
+        name, declared_type, file_hash, size = await download_to_disk(
+            url, file_path, job_id
         )
 
-        file_hash = hash_sha256.hexdigest()
-        existing_file = await file_collection.find_one(
-            {"hash": file_hash, "owner_id": owner_id}
+        await update_job(
+            job_id, status="processing", progress_percent=100, transferred_bytes=size
         )
-        if existing_file:
-            raise ValueError("Duplicate file content already exists in your storage.")
+        if reason := await duplicate_message(file_hash, owner.id):
+            raise ValueError(reason)
+        if not await is_live_folder(folder_id, owner.id):
+            folder_id = None  # Binned while we were downloading
 
-        # Safe MIME detection
-        try:
-            actual_mime_type = magic.from_file(file_path, mime=True)
-        except Exception:
-            actual_mime_type, _ = mimetypes.guess_type(filename)
-            actual_mime_type = actual_mime_type or "application/octet-stream"
-            
-        actual_file_size = os.path.getsize(file_path)
-
-        tg_response = await telegram_service.upload_file(file_path, filename, username)
-        
-        # Check for failure
-        if tg_response.get("status") == "failed":
-            raise ValueError(f"Telegram upload failed: {tg_response.get('error')}")
-
-        file_metadata = FileInDB(
-            name=filename,
-            mime_type=actual_mime_type,
-            hash=file_hash,
-            size=actual_file_size,
-            folder_id=folder_id,
-            owner_id=owner_id,
-            tg_chat_id=tg_response["result"]["chat_id"],
-            tg_message_id=tg_response["result"]["message_id"],
+        document = await store_file(
+            file_path,
+            name,
+            detect_mime_type(file_path, declared_type, name),
+            file_hash,
+            size,
+            folder_id,
+            owner,
+            task_id=job_id,
         )
-        file_dict = file_metadata.model_dump(by_alias=True, exclude=["id"])
-        result = await file_collection.insert_one(file_dict)
+        await update_job(job_id, status="completed", file_id=document["_id"])
 
-        # Propagate size change to parent folders
-        if folder_id:
-            await propagate_size_change(folder_id, actual_file_size, owner_id)
-
-        await upload_job_collection.update_one(
-            {"job_id": job_id},
-            {"$set": {"status": "completed", "file_id": result.inserted_id}},
-        )
+    except TransferCancelled:
+        await transfer_manager.finish_task(job_id, "cancelled")
+        await update_job(job_id, status="cancelled")
 
     except Exception as e:
-        await upload_job_collection.update_one(
-            {"job_id": job_id}, {"$set": {"status": "failed", "error_message": str(e)}}
-        )
+        if isinstance(e, httpx.HTTPError):
+            error = "The connection to that server failed."
+        else:
+            error = str(e) or type(e).__name__
+        logger.warning("URL upload %s failed: %r", job_id, e)
+        await transfer_manager.finish_task(job_id, "failed", error)
+        await update_job(job_id, status="failed", error_message=error)
 
     finally:
         if os.path.exists(file_path):
@@ -163,7 +171,7 @@ async def process_url_download(
 
 
 # ---------------------------------------------------------------------------
-# API Endpoints (No WebSocket or Cancel Endpoint)
+# API Endpoints
 # ---------------------------------------------------------------------------
 
 
@@ -181,19 +189,31 @@ async def upload_from_url(
 ):
     """
     Accepts a URL and initiates a background download process.
+    Follow it (and cancel it) under /tasks, using the job id as the task id.
     """
-    job = UploadJob(owner_id=current_user.id, url=str(request.url))
+    url = str(request.url)
+    folder_id = None if folder_id in (None, "", "root") else folder_id
+    if folder_id:
+        await check_folder_ownership(folder_id, current_user.id, allow_deleted=False)
+    try:
+        await resolve_public_addresses(httpx.URL(url))
+    except UnsafeURLError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    job = UploadJob(owner_id=current_user.id, url=url, file_name=filename_for(url))
     await upload_job_collection.insert_one(
-        job.model_dump(by_alias=True, exclude=["id"])
+        job.model_dump(by_alias=True, exclude={"id"})
+    )
+    transfer_manager.start_task(
+        job.file_name, current_user.username, task_id=job.job_id, task_type="url"
     )
 
     background_tasks.add_task(
         process_url_download,
-        url=str(request.url),
+        url=url,
         job_id=job.job_id,
-        owner_id=current_user.id,
-        username=current_user.username,
-        folder_id=folder_id,
+        owner=current_user,
+        folder_id=folder_id or None,
     )
 
     return URLUploadResponse(

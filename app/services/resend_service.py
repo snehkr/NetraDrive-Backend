@@ -1,5 +1,8 @@
-import resend
+import asyncio
 from datetime import datetime
+from html import escape
+
+import resend
 from pydantic import EmailStr
 from app.config import settings
 
@@ -7,7 +10,7 @@ resend.api_key = settings.resend_api_key
 
 
 async def send_verification_email(email: EmailStr, username: str, token: str):
-    verification_link = f"{settings.base_url}/#/verify-email?token={token}"
+    verification_link = f"{settings.base_url.rstrip('/')}/#/verify-email?token={token}"
 
     html = f"""
     <!DOCTYPE html>
@@ -24,7 +27,7 @@ async def send_verification_email(email: EmailStr, username: str, token: str):
               </tr>
               <tr>
                 <td style="padding:32px;">
-                  <h2>Welcome, {username} 👋</h2>
+                  <h2>Welcome, {escape(username)} 👋</h2>
                   <p>Please verify your email to complete registration.</p>
 
                   <p style="text-align:center; margin:32px 0;">
@@ -57,18 +60,20 @@ async def send_verification_email(email: EmailStr, username: str, token: str):
     </html>
     """
 
-    resend.Emails.send(
+    # The SDK is synchronous; keep it off the event loop
+    await asyncio.to_thread(
+        resend.Emails.send,
         {
             "from": "NetraDrive <verify@mail.netradrive.snehkr.in>",
             "to": [email],
             "subject": "Verify your NetraDrive Account",
             "html": html,
-        }
+        },
     )
 
 
 async def send_reset_password_email(email: EmailStr, username: str, token: str):
-    reset_link = f"{settings.base_url}/#/reset-password?token={token}"
+    reset_link = f"{settings.base_url.rstrip('/')}/#/reset-password?token={token}"
 
     html = f"""
     <!DOCTYPE html>
@@ -86,7 +91,7 @@ async def send_reset_password_email(email: EmailStr, username: str, token: str):
               <tr>
                 <td style="padding:32px;">
                   <h2>Password Reset</h2>
-                  <p>Hello <strong>{username}</strong>,</p>
+                  <p>Hello <strong>{escape(username)}</strong>,</p>
 
                   <p>Click the button below to reset your password.</p>
 
@@ -120,11 +125,13 @@ async def send_reset_password_email(email: EmailStr, username: str, token: str):
     </html>
     """
 
-    resend.Emails.send(
+    # The SDK is synchronous; keep it off the event loop
+    await asyncio.to_thread(
+        resend.Emails.send,
         {
             "from": "NetraDrive <reset@mail.netradrive.snehkr.in>",
             "to": [email],
             "subject": "Reset Your NetraDrive Password",
             "html": html,
-        }
+        },
     )

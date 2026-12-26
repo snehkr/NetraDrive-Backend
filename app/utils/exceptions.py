@@ -10,11 +10,16 @@ credentials_exception = http_exception(
     detail="Could not validate credentials",
 )
 
-not_found_exception = http_exception(
-    status_code=status.HTTP_404_NOT_FOUND, detail="Item not found"
-)
 
-forbidden_exception = http_exception(
-    status_code=status.HTTP_403_FORBIDDEN,
-    detail="You do not have permission to access this resource",
-)
+def not_found_exception(detail: str = "Item not found") -> HTTPException:
+    return http_exception(status.HTTP_404_NOT_FOUND, detail)
+
+
+def forbidden_exception(
+    detail: str = "You do not have permission to access this resource",
+) -> HTTPException:
+    return http_exception(status.HTTP_403_FORBIDDEN, detail)
+
+
+def conflict_exception(detail: str) -> HTTPException:
+    return http_exception(status.HTTP_409_CONFLICT, detail)

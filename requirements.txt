@@ -1,4 +1,5 @@
 fastapi[all]
+httpx
 motor
 aiofiles
 resend
@@ -13,3 +14,4 @@ tgcrypto
 pymongo[srv]==4.6.3
 pydantic-settings
 sse-starlette
+Pillow

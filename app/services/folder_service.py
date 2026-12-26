@@ -1,159 +1,221 @@
-from datetime import datetime
 from typing import Optional
+
 from bson import ObjectId
-from app.database import folder_collection, file_collection
-from app.utils.exceptions import not_found_exception, forbidden_exception
+from pymongo.collation import Collation
+
+from app.database import file_collection, folder_collection
+from app.utils.exceptions import conflict_exception, forbidden_exception, not_found_exception
+from app.utils.time_utils import utcnow
+
+# NOTE: `_id` is an ObjectId while `parent_id` / `folder_id` hold its string
+# form. A $graphLookup from `_id` to `parent_id` therefore never matches, so the
+# tree is walked level by level with converted ids.
+
+
+async def get_descendant_folder_ids(folder_id: str, owner_id: ObjectId) -> list[str]:
+    """IDs of every folder below `folder_id` (excluding itself)."""
+    seen = {folder_id}
+    level = [folder_id]
+    while level:
+        children = await folder_collection.find(
+            {"parent_id": {"$in": level}, "owner_id": owner_id}, {"_id": 1}
+        ).to_list(None)
+        # `seen` also protects against parent loops left in old data
+        level = [cid for c in children if (cid := str(c["_id"])) not in seen]
+        seen.update(level)
+    seen.discard(folder_id)
+    return list(seen)
+
+
+async def get_ancestor_folder_ids(
+    folder_id: Optional[str], owner_id: ObjectId
+) -> list[str]:
+    """IDs from `folder_id` (included) up to the top-level folder."""
+    path: list[str] = []
+    while folder_id and folder_id not in path:
+        folder = await folder_collection.find_one(
+            {"_id": ObjectId(folder_id), "owner_id": owner_id}, {"parent_id": 1}
+        )
+        if not folder:
+            break
+        path.append(folder_id)
+        folder_id = folder.get("parent_id")
+    return path
 
 
 # --- Function to get all nested children (folders and files) ---
 async def get_all_nested_children(
     folder_id: str, owner_id: ObjectId
 ) -> tuple[list[str], list[str]]:
-    """
-    Optimized version using MongoDB $graphLookup.
-    """
-    pipeline = [
-        {"$match": {"_id": ObjectId(folder_id), "owner_id": owner_id}},
-        {
-            "$graphLookup": {
-                "from": "folders",
-                "startWith": "$_id",
-                "connectFromField": "_id",
-                "connectToField": "parent_id",
-                "as": "descendants",
-                "restrictSearchWithMatch": {"owner_id": owner_id},
-            }
-        },
-    ]
-
-    result = await folder_collection.aggregate(pipeline).to_list(1)
-
-    if not result:
-        return [], []
-
-    # Extract all folder IDs (the root + all descendants)
-    folder_ids = [str(result[0]["_id"])]
-    folder_ids.extend([str(f["_id"]) for f in result[0]["descendants"]])
-
-    # Prepare list of subfolder IDs (excluding the root folder)
-    subfolder_ids = [fid for fid in folder_ids if fid != folder_id]
-
-    # Fetch all files that are in ANY of these folders
+    subfolder_ids = await get_descendant_folder_ids(folder_id, owner_id)
     files = await file_collection.find(
-        {"folder_id": {"$in": folder_ids}, "owner_id": owner_id}, projection={"_id": 1}
+        {"folder_id": {"$in": [folder_id, *subfolder_ids]}, "owner_id": owner_id},
+        {"_id": 1},
     ).to_list(None)
-
-    file_ids = [str(f["_id"]) for f in files]
-
-    return subfolder_ids, file_ids
+    return subfolder_ids, [str(f["_id"]) for f in files]
 
 
 # --- Function to check folder ownership ---
-async def check_folder_ownership(folder_id: str, owner_id: ObjectId):
+async def check_folder_ownership(
+    folder_id: str, owner_id: ObjectId, allow_deleted: bool = True
+):
     folder = await folder_collection.find_one({"_id": ObjectId(folder_id)})
-    if not folder:
+    if not folder or (folder.get("is_deleted") and not allow_deleted):
         raise not_found_exception("Folder not found")
     if folder["owner_id"] != owner_id:
         raise forbidden_exception("You do not own this folder")
     return folder
 
 
-# --- Function to update the deleted status of items ---
-async def update_item_deleted_status(
-    collection, item_ids: list[str], owner_id: ObjectId, is_deleted: bool
-):
-    if not item_ids:
-        return
-
-    object_ids = [ObjectId(id_str) for id_str in item_ids]
-    update_data = {
-        "$set": {
-            "is_deleted": is_deleted,
-            "deleted_at": datetime.utcnow() if is_deleted else None,
-        }
-    }
-    await collection.update_many(
-        {"_id": {"$in": object_ids}, "owner_id": owner_id}, update_data
+async def is_live_folder(folder_id: Optional[str], owner_id: ObjectId) -> bool:
+    """True when items can live here: the root, or a folder outside the bin."""
+    if not folder_id:
+        return True
+    return bool(
+        await folder_collection.find_one(
+            {"_id": ObjectId(folder_id), "owner_id": owner_id, "is_deleted": False},
+            {"_id": 1},
+        )
     )
 
 
-# --- Function to calculate the total size of a folder ---
-async def calculate_folder_size(folder_id: str, owner_id: ObjectId) -> int:
+async def find_folder_by_name(
+    name: str,
+    parent_id: Optional[str],
+    owner_id: ObjectId,
+    exclude_id: Optional[str] = None,
+):
+    """Case-insensitive lookup of a folder outside the bin."""
+    query: dict = {
+        "name": name,
+        "parent_id": parent_id,
+        "owner_id": owner_id,
+        "is_deleted": False,
+    }
+    if exclude_id:
+        query["_id"] = {"$ne": ObjectId(exclude_id)}
+    return await folder_collection.find_one(
+        query, collation=Collation(locale="en", strength=2)
+    )
+
+
+async def free_folder_name(
+    name: str, parent_id: Optional[str], owner_id: ObjectId, exclude_id: str
+) -> str:
+    """`name`, or `name (1)`, `name (2)`… when it is already taken."""
+    candidate, n = name, 0
+    while await find_folder_by_name(candidate, parent_id, owner_id, exclude_id):
+        n += 1
+        candidate = f"{name} ({n})"
+    return candidate
+
+
+# --- Bin and restore ---
+async def bin_folder(folder_id: str, owner_id: ObjectId):
     """
-    Calculates the total size of all files within a folder and its subfolders
-    using a highly efficient single aggregation query.
+    Move a folder and everything inside it to the bin.
+
+    The whole batch shares one timestamp. Items that were already in the bin
+    keep their older one, which is how `restore_folder` tells them apart.
     """
-    # Use $graphLookup to find all descendant folders in a single query
-    folder_tree_pipeline = [
-        {"$match": {"_id": ObjectId(folder_id), "owner_id": owner_id}},
+    subfolder_ids, file_ids = await get_all_nested_children(folder_id, owner_id)
+    update = {"$set": {"is_deleted": True, "deleted_at": utcnow()}}
+    for collection, ids in (
+        (folder_collection, [folder_id, *subfolder_ids]),
+        (file_collection, file_ids),
+    ):
+        await collection.update_many(
+            {
+                "_id": {"$in": [ObjectId(i) for i in ids]},
+                "owner_id": owner_id,
+                "is_deleted": False,
+            },
+            update,
+        )
+
+
+async def restore_folder(folder: dict, owner_id: ObjectId):
+    """
+    Bring back a folder and what was binned together with it.
+
+    If its old location is gone it returns to the root, and if its name was
+    reused in the meantime it gets a numbered one.
+    """
+    folder_id = str(folder["_id"])
+    old_parent = folder.get("parent_id")
+    parent_id = old_parent if await is_live_folder(old_parent, owner_id) else None
+    name = await free_folder_name(folder["name"], parent_id, owner_id, folder_id)
+
+    subfolder_ids, file_ids = await get_all_nested_children(folder_id, owner_id)
+    if await file_collection.find_one({
+        "owner_id": owner_id, "folder_id": {"$in": [folder_id, *subfolder_ids]},
+        "delete_pending": True,
+    }):
+        raise conflict_exception("Deletion was interrupted. Retry deletion before continuing.")
+    contents: dict = {"owner_id": owner_id, "is_deleted": True}
+    if folder.get("deleted_at"):
+        contents["deleted_at"] = {"$gte": folder["deleted_at"]}
+    restored = {"$set": {"is_deleted": False, "deleted_at": None}}
+
+    await folder_collection.update_one(
+        {"_id": folder["_id"]},
         {
-            "$graphLookup": {
-                "from": "folders",
-                "startWith": "$_id",
-                "connectFromField": "_id",
-                "connectToField": "parent_id",
-                "as": "descendants",
-                "restrictSearchWithMatch": {"owner_id": owner_id},
+            "$set": {
+                "is_deleted": False,
+                "deleted_at": None,
+                "parent_id": parent_id,
+                "name": name,
             }
         },
-    ]
-    result = await folder_collection.aggregate(folder_tree_pipeline).to_list(1)
+    )
+    for collection, ids in (
+        (folder_collection, subfolder_ids),
+        (file_collection, file_ids),
+    ):
+        await collection.update_many(
+            {**contents, "_id": {"$in": [ObjectId(i) for i in ids]}}, restored
+        )
 
-    if not result:
-        return 0
+    if parent_id != old_parent:
+        size = await calculate_folder_size(folder_id, owner_id)
+        await propagate_size_change(old_parent, -size, owner_id)
 
-    # Collect all folder IDs from the tree (the starting folder + all its children)
-    main_folder = result[0]
-    all_folder_ids_in_tree = [main_folder["_id"]] + [
-        desc["_id"] for desc in main_folder["descendants"]
-    ]
 
-    # Find all files that belong to any of these folders
-    all_file_docs = await file_collection.find(
-        {"folder_id": {"$in": [str(fid) for fid in all_folder_ids_in_tree]}}
-    ).to_list(None)
-
-    if not all_file_docs:
-        return 0
-
-    total_size = 0
-    storage_ids_to_lookup = []
-
-    # Separate legacy files from new files (same logic as before)
-    for doc in all_file_docs:
-        if "storage_object_id" in doc:
-            storage_ids_to_lookup.append(doc["storage_object_id"])
-        elif "size" in doc:
-            total_size += doc["size"]
-
-    return total_size
+# --- Sizes ---
+async def calculate_folder_size(folder_id: str, owner_id: ObjectId) -> int:
+    """Total size of all files within a folder and its subfolders."""
+    folder_ids = [folder_id, *await get_descendant_folder_ids(folder_id, owner_id)]
+    result = await file_collection.aggregate(
+        [
+            {"$match": {"folder_id": {"$in": folder_ids}, "owner_id": owner_id}},
+            {"$group": {"_id": None, "total": {"$sum": "$size"}}},
+        ]
+    ).to_list(1)
+    return result[0]["total"] if result else 0
 
 
 async def propagate_size_change(
-    folder_id: Optional[str], size_delta: int, owner_id: str
+    folder_id: Optional[str], size_delta: int, owner_id: ObjectId
 ):
-    """
-    Recursively updates the size of a folder and all its parents.
-    """
+    """Add `size_delta` to a folder and all its parents."""
     if not folder_id or size_delta == 0:
         return
+    path = await get_ancestor_folder_ids(folder_id, owner_id)
+    await folder_collection.update_many(
+        {"_id": {"$in": [ObjectId(fid) for fid in path]}, "owner_id": owner_id},
+        {"$inc": {"size": size_delta}},
+    )
 
-    current_folder_id = folder_id
 
-    # Traverse up the tree until we hit the root
-    while current_folder_id:
-        # Update the current folder's size
+async def refresh_sizes(ids, owner_id: ObjectId):
+    for folder_id in ids:
+        size = await calculate_folder_size(folder_id, owner_id)
         await folder_collection.update_one(
-            {"_id": ObjectId(current_folder_id), "owner_id": owner_id},
-            {"$inc": {"size": size_delta}},
+            {"_id": ObjectId(folder_id), "owner_id": owner_id},
+            {"$set": {"size": size}, "$unset": {"size_dirty": ""}},
         )
 
-        # Get parent ID to continue traversal
-        folder = await folder_collection.find_one(
-            {"_id": ObjectId(current_folder_id)}, {"parent_id": 1}
-        )
 
-        if not folder:
-            break
-
-        current_folder_id = folder.get("parent_id")
+async def repair_pending_sizes():
+    async for folder in folder_collection.find({"size_dirty": True}, {"owner_id": 1}):
+        await refresh_sizes([str(folder["_id"])], folder["owner_id"])

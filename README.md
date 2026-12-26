@@ -94,7 +94,8 @@ Follow these steps to get the NetraDrive API server running on your local machin
 
 - Python 3.10+
 - MongoDB Server
-- A Telegram Account and Bot Token
+- A Telegram account with an API ID and hash from [my.telegram.org](https://my.telegram.org)
+- `libmagic` (optional; improves file type detection for URL uploads)
 
 ### Setup
 
@@ -121,35 +122,9 @@ Follow these steps to get the NetraDrive API server running on your local machin
   ```
 
 - Set up Environment Variables:
+  - Copy `example.env` to `.env` in the root directory and fill in the values. The optional settings are documented in the same file.
 
-  - Create a .env file in the root directory by copying .env.example. Fill in the required values.
-
-  ```toml
-
-  # --- Application Settings ---
-
-  DATABASE_URL="mongodb://localhost:27017"
-  DB_NAME="netradrive"
-
-  # --- JWT Authentication ---
-
-  SECRET_KEY="your_super_secret_key_for_jwt"
-  REFRESH_SECRET_KEY="your_super_secret_refresh_key_for_jwt"
-  ALGORITHM="HS256"
-  ACCESS_TOKEN_EXPIRE_MINUTES=30
-  REFRESH_TOKEN_EXPIRE_DAYS=7
-
-  # --- Telegram API Credentials (from my.telegram.org) ---
-
-  TELEGRAM_API_ID="your_api_id"
-  TELEGRAM_API_HASH="your_api_hash"
-  TELEGRAM_SESSION_STRING="paste_your_long_exported_session_string_here"
-
-  # The ID of the private Telegram channel/chat where files will be stored
-
-  TELEGRAM_STORAGE_CHAT_ID="-100..."
-
-  ```
+  - Create the Telegram session string with `python generate_session.py` and paste it into `TELEGRAM_SESSION_STRING`.
 
 - Run the server:
 
@@ -158,8 +133,27 @@ Follow these steps to get the NetraDrive API server running on your local machin
   ```
 
 - Access the API Docs:
-
   - Navigate to `http://127.0.0.1:8000/docs` in your browser to see the interactive Swagger UI.
+
+> **Run a single worker.** Transfer progress, cancellation and rate limits live in memory, so `--workers 2` or several instances would each see only part of them.
+
+### Upgrading from 1.0
+
+Version 1.0 skipped nested folders when binning or deleting, and left wrong folder sizes behind. After upgrading, check your data and repair it:
+
+```bash
+python -m scripts.repair_folders          # report only
+python -m scripts.repair_folders --apply  # write the changes
+```
+
+Pending `size_dirty` folder size repairs also run automatically on startup.
+
+Clients need these changes:
+
+- `/tasks` endpoints now require a login and always act on the signed-in user.
+- The WebSocket moved to `/api/v1/ws/tasks`. Send `{"token": "<access token>"}` as the first message.
+- Name conflicts and duplicate uploads answer `409` instead of `400`; an unverified login answers `403` instead of `401`.
+- Listing the bin returns only its top level. A binned folder's contents come and go with it.
 
 ## 📖 API Endpoint Documentation
 
@@ -172,7 +166,11 @@ Here is a summary of the available API endpoints. All endpoints are prefixed wit
 | `/signup`                                                | `POST`   | Register a new user.                                          |
 | `/token`                                                 | `POST`   | Login to get access and refresh tokens.                       |
 | `/refresh_token`                                         | `POST`   | Generate a new access token using a refresh token.            |
-| `/verify-email `                                         | `GET`    | Verify a user email                                           |
+| `/verify-email`                                          | `GET`    | Verify a user email                                           |
+| `/resend-verification`                                   | `POST`   | Send a new verification email.                                |
+| `/forgot-password`                                       | `POST`   | Email a password reset link.                                  |
+| `/reset-password`                                        | `POST`   | Set a new password with a reset token (works once).           |
+| `/change-password`                                       | `POST`   | Change the password and sign out other sessions.              |
 |                                                          |          |                                                               |
 | **🗂️ Folders (`/api/v1/folders`)**                       |          |                                                               |
 |                                                          |          |                                                               |
@@ -188,7 +186,11 @@ Here is a summary of the available API endpoints. All endpoints are prefixed wit
 |                                                          |          |                                                               |
 | `/upload`                                                | `POST`   | Upload a file from your computer.                             |
 | `/`                                                      | `GET`    | List files in a given folder (or root).                       |
-| `/{file_id}/download`                                    | `GET`    | Download a file.                                              |
+| `/recent`                                                | `GET`    | List the most recently added files.                           |
+| `/{file_id}/download`                                    | `GET`    | Download a file (supports ranges).                            |
+| `/{file_id}/link`                                        | `POST`   | Create a private, short-lived URL for previews and downloads. |
+| `/{file_id}/stream?token=`                               | `GET`    | Open such a URL. Needs no login.                              |
+| `/{file_id}/thumbnail`                                   | `GET`    | Get a small WebP preview of an image.                         |
 | `/{file_id}/bin`                                         | `PUT`    | Move a file to the bin.                                       |
 | `/{file_id}/restore`                                     | `PUT`    | Restore a file from the bin.                                  |
 | `/{file_id}`                                             | `DELETE` | Permanently delete a file.                                    |
@@ -197,26 +199,38 @@ Here is a summary of the available API endpoints. All endpoints are prefixed wit
 |                                                          |          |                                                               |
 | `/files/search/?q={query}`                               | `GET`    | Search for files and folders.                                 |
 | `/files/{file_id}/preview`                               | `GET`    | Preview a file in the browser.                                |
-| `/{item_type}/{item_id}/rename`                          | `PUT`    | Rename a file or a folder.                                    |
-| `/{item_type}/{item_id}/move`                            | `PUT`    | Move a file or a folder to a new parent/root.                 |
-| `/{item_type}s/{item_id}/star`                           | `PUT`    | Star a file or folder.                                        |
-| `/{item_type}s/{item_id}/unstar`                         | `PUT`    | Unstar a file or folder.                                      |
+| `/{item_type}/{item_id}/rename`                          | `PUT`    | Rename a file or folder (`file`/`files`, `folder`/`folders`). |
+| `/{item_type}/{item_id}/move`                            | `PUT`    | Move a file or folder (`file`/`files`, `folder`/`folders`).   |
+| `/{item_type}/{item_id}/star`                            | `PUT`    | Star a file or folder (`file`/`files`, `folder`/`folders`).   |
+| `/{item_type}/{item_id}/unstar`                          | `PUT`    | Unstar a file or folder (`file`/`files`, `folder`/`folders`). |
 |                                                          |          |                                                               |
 | **📥 URL Downloads (`/api/v1/`)**                        |          |                                                               |
 |                                                          |          |                                                               |
 | `/upload/from-url`                                       | `POST`   | Submit a URL to be downloaded in the background.              |
 | `/upload/status/{job_id}`                                | `GET`    | Get the status and progress of a URL download job.            |
 |                                                          |          |                                                               |
-| **👤 Users (`/api/v1/ai`)**                              |          |                                                               |
+| **🗑️ Bin (`/api/v1/bin`)**                               |          |                                                               |
 |                                                          |          |                                                               |
-| `/me/storage`                                            | `GET`    | Get the current user's total storage usage in bytes.          |
+| `/`                                                      | `DELETE` | Permanently delete everything in the bin.                     |
+|                                                          |          |                                                               |
+| **🔗 Sharing (`/api/v1/share`)**                         |          |                                                               |
+|                                                          |          |                                                               |
+| `/generate/{file_id}`                                    | `POST`   | Create a public link, optionally with an expiry.              |
+| `/`                                                      | `GET`    | List your public links.                                       |
+| `/{link_id}`                                             | `DELETE` | Stop sharing.                                                 |
+| `/s/{link_id}` (no prefix)                               | `GET`    | Open a shared file. Add `?download=true` to save it.          |
+|                                                          |          |                                                               |
+| **👤 Users (`/api/v1/users`)**                           |          |                                                               |
+|                                                          |          |                                                               |
+| `/me`                                                    | `GET`    | Get the current user's profile.                               |
+| `/me/storage`                                            | `GET`    | Get storage usage, split by type, and the upload limits.      |
 |                                                          |          |                                                               |
 | **📢 Tasks & WebSockets (`/api/v1/tasks & /api/v1/ws`)** |          |                                                               |
 |                                                          |          |                                                               |
-| `/tasks`                                                 | `GET`    | Get all active tasks for a user from memory.                  |
+| `/tasks/`                                                | `GET`    | Get your running and recently finished transfers.             |
 | `/tasks/cancel/{task_id}`                                | `POST`   | Cancel an active transfer task.                               |
-| `/tasks/history`                                         | `GET`    | Get finished tasks for a user from the database.              |
-| `/ws/tasks/{user_id}`                                    | `WS`     | WebSocket endpoint for real-time task updates.                |
+| `/tasks/history`                                         | `GET`    | Get your past transfers from the database.                    |
+| `/ws/tasks`                                              | `WS`     | WebSocket endpoint for real-time task updates.                |
 
 ---
 
@@ -228,4 +242,4 @@ Contributions are welcome! Please fork the repo and submit a pull request with y
 
 ## 📜 License
 
-MIT License © 2025 Sneh Kr.
+MIT License © 2025-26 Sneh Kr.
