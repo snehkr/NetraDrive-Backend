@@ -5,23 +5,14 @@ from collections import OrderedDict
 from contextlib import aclosing
 from typing import AsyncGenerator, Optional
 
-try:
-    asyncio.get_running_loop()
-except RuntimeError:
-    # Pyrogram looks up the event loop while it is being imported. Python 3.14+
-    # no longer creates one on demand, so scripts and tests need it set up.
-    asyncio.set_event_loop(asyncio.new_event_loop())
-
-from pyrogram import Client, utils as pyrogram_utils
+import pyrogram
+from pyrogram import Client, raw
+from pyrogram.crypto import aes as pyrogram_aes
 from pyrogram.types import Message
 
 from app.config import settings
 from app.services.transfer_manager import TransferCancelled, transfer_manager
 from app.utils.progress import progress
-
-# Pyrogram 2.0.106 rejects channel IDs beyond -1002147483647, though Telegram
-# now assigns larger IDs (e.g. -1003968081152, -1004340843498).
-pyrogram_utils.MIN_CHANNEL_ID = -1009999999999
 
 logger = logging.getLogger(__name__)
 
@@ -31,23 +22,36 @@ DELETE_BATCH = 100  # Telegram accepts at most 100 ids per delete call
 MESSAGE_CACHE_SIZE = 256
 MESSAGE_CACHE_TTL_SECONDS = 60.0
 
-# Initialize the Telegram client purely in-memory using your session string
-app = Client(
-    name="netradrive_memory",
-    api_id=settings.telegram_api_id,
-    api_hash=settings.telegram_api_hash,
-    session_string=settings.telegram_session_string,
-    in_memory=True,
-    no_updates=True,
-    sleep_threshold=15,
-    max_concurrent_transmissions=settings.telegram_max_transmissions,
-)
+def _build_client() -> Client:
+    # Tuned for a headless storage client using Kurigram (MTProto fork of Pyrogram).
+    return Client(
+        name="netradrive_memory",
+        api_id=settings.telegram_api_id,
+        api_hash=settings.telegram_api_hash,
+        session_string=settings.telegram_session_string,
+        in_memory=True,
+        no_updates=True,
+        skip_updates=True,
+        workers=1,
+        sleep_threshold=15,
+        retries=10,
+        retry_delay=1,
+        timeout=15,
+        max_concurrent_transmissions=settings.telegram_max_transmissions,
+        max_message_cache_size=MESSAGE_CACHE_SIZE,
+        max_topic_cache_size=1,
+        max_sticker_set_name_cache_size=1,
+        fetch_replies=False,
+        fetch_topics=False,
+        fetch_stories=False,
+        fetch_stickers=False,
+    )
 
 
 # Telegram service class
 class TelegramService:
-    def __init__(self, client: Client):
-        self.client = client
+    def __init__(self, client: Optional[Client] = None):
+        self.client: Optional[Client] = client
         self.chat_id = settings.telegram_storage_chat_id
         # Avoid an extra Telegram RPC round-trip on every Range seek.
         self._message_cache: OrderedDict[int, tuple[float, Message]] = OrderedDict()
@@ -76,9 +80,23 @@ class TelegramService:
         for message_id in message_ids:
             self._message_cache.pop(message_id, None)
 
+    def _require_client(self) -> Client:
+        if self.client is None:
+            raise RuntimeError("Telegram client has not been started")
+        return self.client
+
     async def start(self):
+        if self.client is None:
+            self.client = _build_client()
+
         if not self.client.is_connected:
-            logger.info("Connecting Pyrogram client (in-memory)...")
+            backend = getattr(pyrogram_aes._crypto_backend, "__name__", "unknown")
+            logger.info(
+                "Connecting Kurigram %s (layer %s, crypto=%s, in-memory)...",
+                pyrogram.__version__,
+                raw.all.layer,
+                backend,
+            )
             await self.client.start()
 
             try:
@@ -95,7 +113,7 @@ class TelegramService:
 
     async def stop(self):
         self._message_cache.clear()
-        if self.client.is_connected:
+        if self.client is not None and self.client.is_connected:
             await self.client.stop()
 
     # -------------------------
@@ -111,7 +129,8 @@ class TelegramService:
         task_id = transfer_manager.start_task(file_name, user_id, task_id)
 
         async def coro():
-            msg: Message | None = await self.client.send_document(
+            client = self._require_client()
+            msg: Message | None = await client.send_document(
                 chat_id=self.chat_id,
                 document=file_path,
                 caption=file_name[:CAPTION_LIMIT],
@@ -119,6 +138,7 @@ class TelegramService:
                 # Otherwise Telegram may turn GIFs and videos into media
                 # messages, which are re-encoded and no longer documents.
                 force_document=True,
+                disable_notification=True,
                 progress=progress,
                 progress_args=(task_id,),
             )
@@ -139,7 +159,9 @@ class TelegramService:
             cached = self._get_cached_message(message_id)
             if cached is not None:
                 return cached
-        message = await self.client.get_messages(self.chat_id, message_id)
+        message = await self._require_client().get_messages(
+            self.chat_id, message_id, replies=0
+        )
         if not message or message.empty or not message.media:
             self._message_cache.pop(message_id, None)
             return None
@@ -165,7 +187,7 @@ class TelegramService:
         # aclosing: an open stream holds one of the few transmission slots, so
         # it has to be released the moment the client goes away.
         async with aclosing(
-            self.client.stream_media(message, limit=chunk_count, offset=first_chunk)
+            self._require_client().stream_media(message, limit=chunk_count, offset=first_chunk)
         ) as stream:
             async for chunk in stream:
                 chunk = chunk[skip : skip + remaining]
@@ -187,7 +209,7 @@ class TelegramService:
     # Edit message caption
     # -------------------------
     async def edit_message_caption(self, message_id: int, new_caption: str):
-        await self.client.edit_message_caption(
+        await self._require_client().edit_message_caption(
             chat_id=self.chat_id,
             message_id=message_id,
             caption=new_caption[:CAPTION_LIMIT],
@@ -200,9 +222,9 @@ class TelegramService:
     async def delete_messages(self, message_ids: list[int]):
         self.invalidate_messages(message_ids)
         for i in range(0, len(message_ids), DELETE_BATCH):
-            await self.client.delete_messages(
+            await self._require_client().delete_messages(
                 self.chat_id, message_ids[i : i + DELETE_BATCH]
             )
 
 
-telegram_service = TelegramService(app)
+telegram_service = TelegramService()

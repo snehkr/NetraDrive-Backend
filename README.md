@@ -48,7 +48,7 @@ This backend API acts as the brain of the operation. It manages users, file and 
 | :-------------------- | :----------------------------------------------------------- |
 | **Backend Framework** | FastAPI                                                      |
 | **Database**          | MongoDB with Motor (for asynchronous operations)             |
-| **File Storage**      | Telegram API (via a service like Pyrogram)                   |
+| **File Storage**      | Telegram API (via Kurigram + `kuricrypt`)                    |
 | **Authentication**    | JWT (JSON Web Tokens) with OAuth2PasswordRequestForm         |
 | **Data Validation**   | Pydantic V2                                                  |
 | **Real-time Comms**   | WebSockets                                                   |

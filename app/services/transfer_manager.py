@@ -81,13 +81,20 @@ class TransferManager:
             coro.close()  # No-op if it ran; avoids a leak if it never did
 
     async def _execute_task(self, task_id: str, coro: Coroutine, defer_completion: bool):
-        if task_id not in self.tasks:
+        task = self.tasks.get(task_id)
+        if not task:
             return {"task_id": task_id, "status": "not_found"}
 
+        task["runner"] = asyncio.current_task()
         try:
             self.check_cancelled(task_id)
             await self.begin_phase(task_id, "in_progress")
             result = await coro
+        except asyncio.CancelledError:
+            if cancel_manager.is_cancelled(task_id):
+                await self.finish_task(task_id, "cancelled")
+                return {"task_id": task_id, "status": "cancelled"}
+            raise
         except TransferCancelled:
             await self.finish_task(task_id, "cancelled")
             return {"task_id": task_id, "status": "cancelled"}
@@ -95,6 +102,8 @@ class TransferManager:
             logger.exception("Transfer %s failed", task_id)
             await self.finish_task(task_id, "failed", str(e))
             return {"task_id": task_id, "status": "failed", "error": str(e)}
+        finally:
+            task.pop("runner", None)
 
         if not defer_completion:
             await self.finish_task(task_id, "completed")
@@ -226,14 +235,17 @@ class TransferManager:
     def cancel_task(self, task_id: str, user_id: str) -> str:
         """
         Ask a transfer to stop. Returns "cancelled", "not_found" or "finished".
-        The transfer notices at its next chunk and cleans up after itself.
+        Also cancels the running task so stalled RPCs stop promptly.
         """
         task = self.tasks.get(task_id)
         if not task or task["user_id"] != user_id:
             return "not_found"
         if task["status"] not in ACTIVE_STATUSES or task.get("committing"):
             return "finished"
+        already_cancelled = cancel_manager.is_cancelled(task_id)
         cancel_manager.cancel(task_id)
+        if not already_cancelled and (runner := task.get("runner")):
+            runner.cancel()
         return "cancelled"
 
     # -------------------------

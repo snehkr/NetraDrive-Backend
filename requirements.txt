@@ -8,9 +8,8 @@ bcrypt==3.2.2
 passlib[bcrypt]==1.7.4
 python-magic
 python-jose[cryptography]
-pyrogram
+kurigram[fast]
 fastapi-mail
-tgcrypto
 pymongo[srv]==4.6.3
 pydantic-settings
 sse-starlette
