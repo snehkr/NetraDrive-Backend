@@ -12,12 +12,16 @@ except RuntimeError:
     # no longer creates one on demand, so scripts and tests need it set up.
     asyncio.set_event_loop(asyncio.new_event_loop())
 
-from pyrogram import Client
+from pyrogram import Client, utils as pyrogram_utils
 from pyrogram.types import Message
 
 from app.config import settings
 from app.services.transfer_manager import TransferCancelled, transfer_manager
 from app.utils.progress import progress
+
+# Pyrogram 2.0.106 rejects channel IDs beyond -1002147483647, though Telegram
+# now assigns larger IDs (e.g. -1003968081152, -1004340843498).
+pyrogram_utils.MIN_CHANNEL_ID = -1009999999999
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +38,7 @@ app = Client(
     api_hash=settings.telegram_api_hash,
     session_string=settings.telegram_session_string,
     in_memory=True,
+    no_updates=True,
     sleep_threshold=15,
     max_concurrent_transmissions=settings.telegram_max_transmissions,
 )
