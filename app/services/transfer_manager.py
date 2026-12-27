@@ -126,6 +126,38 @@ class TransferManager:
         self._notify(task_id, status)
         self.fire_bg_task(self._cleanup_task(task_id))
 
+    def reset_failed_task(self, task_id: str, user_id: str, file_name: str) -> bool:
+        """Atomically re-queue a user's failed task for an explicit retry."""
+        task = self.tasks.get(task_id)
+        if not task or task["user_id"] != user_id or task["status"] != "failed":
+            return False
+        cancel_manager.start(task_id)
+        task.update(
+            file_name=file_name,
+            status="queued",
+            start_time=None,
+            transferred=0,
+            total=0,
+            error=None,
+            committing=False,
+            last_db_update=0,
+            last_ws_update=0,
+        )
+        self._notify(task_id, "queued")
+        return True
+
+    async def mark_recovered_completed(self, task_id: str):
+        """Promote a failed or active task to completed after recovering a saved file."""
+        cancel_manager.finish(task_id)
+        task = self.tasks.get(task_id)
+        if not task or task["status"] not in (*ACTIVE_STATUSES, "failed"):
+            return
+        task["status"] = "completed"
+        task["error"] = None
+        await self._save_progress_db(task_id)
+        self._notify(task_id, "completed")
+        self.fire_bg_task(self._cleanup_task(task_id))
+
     async def _cleanup_task(self, task_id: str, delay: int = 600):
         """Remove a finished task from memory after `delay` seconds (default 10 min)."""
         await asyncio.sleep(delay)

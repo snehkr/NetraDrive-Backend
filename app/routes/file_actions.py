@@ -5,7 +5,7 @@ from enum import Enum
 from bson import ObjectId
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.auth.auth import get_current_user
 from app.database import file_collection, folder_collection
@@ -15,8 +15,9 @@ from app.models.user import UserInDB
 from app.services.mutations import locked_user
 from app.services.folder_service import (
     find_folder_by_name,
-    get_descendant_folder_ids,
     get_ancestor_folder_ids,
+    get_descendant_folder_ids,
+    mark_sizes_dirty,
     refresh_sizes,
 )
 from app.services.streaming import stream_response
@@ -183,13 +184,13 @@ async def move_item(
 
     # Recalculate only affected ancestors from persisted files. Unlike two
     # independent increments this can safely be repeated after interruption.
-    affected = set(await get_ancestor_folder_ids(old_parent_id, current_user.id))
-    affected.update(await get_ancestor_folder_ids(target_id, current_user.id))
-    if affected:
-        await folder_collection.update_many(
-            {"owner_id": current_user.id, "_id": {"$in": [ObjectId(i) for i in affected]}},
-            {"$set": {"size_dirty": True}},
-        )
+    affected = await mark_sizes_dirty(
+        [
+            *await get_ancestor_folder_ids(old_parent_id, current_user.id),
+            *await get_ancestor_folder_ids(target_id, current_user.id),
+        ],
+        current_user.id,
+    )
     try:
         await item_type.collection.update_one(
             {"_id": item["_id"]}, {"$set": {parent_key: target_id}}
@@ -197,7 +198,16 @@ async def move_item(
     except DuplicateKeyError:
         raise conflict_exception(NAME_TAKEN)
     finally:
-        await refresh_sizes(affected, current_user.id)
+        if affected:
+            try:
+                await refresh_sizes(affected, current_user.id)
+            except PyMongoError:
+                # Leave size_dirty set for repair_pending_sizes() instead of
+                # failing a committed move or masking a 409 Conflict.
+                logger.exception(
+                    "Could not refresh folder sizes after moving %s; leaving size_dirty set",
+                    item["_id"],
+                )
 
     return message
 

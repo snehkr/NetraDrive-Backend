@@ -1,10 +1,12 @@
 import hashlib
+import logging
 import os
 import uuid
 from typing import List, Optional
 
 import aiofiles
 from bson import ObjectId
+from pymongo.errors import PyMongoError
 from fastapi import (
     APIRouter,
     Depends,
@@ -26,19 +28,23 @@ from app.services.mutations import locked_user
 from app.services import thumbnail_service
 from app.services.folder_service import (
     check_folder_ownership,
+    get_ancestor_folder_ids,
     is_live_folder,
-    propagate_size_change,
+    mark_sizes_dirty,
+    refresh_sizes,
 )
 from app.services.storage_service import (
     StorageError,
+    _format_duplicate,
+    _is_same_upload,
+    _public_file_doc,
     delete_file_permanently,
-    duplicate_message,
     guess_mime_type,
     list_bin,
     store_file,
 )
 from app.services.streaming import stream_response
-from app.services.transfer_manager import TransferCancelled, transfer_manager
+from app.services.transfer_manager import ACTIVE_STATUSES, TransferCancelled, transfer_manager
 from app.utils.exceptions import (
     conflict_exception,
     credentials_exception,
@@ -50,6 +56,7 @@ from app.utils.filenames import clean_filename
 from app.utils.time_utils import utcnow
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 TEMP_DIR = "temp_uploads"
 os.makedirs(TEMP_DIR, exist_ok=True)
 
@@ -88,14 +95,25 @@ async def upload_file(
     if folder_id:
         await check_folder_ownership(folder_id, current_user.id, allow_deleted=False)
 
-    if str(task_id) in transfer_manager.tasks:
+    task_id_str = str(task_id) if task_id else None
+    existing_task = (
+        transfer_manager.tasks.get(task_id_str) if task_id_str else None
+    )
+    if existing_task and (
+        existing_task["user_id"] != current_user.username
+        or existing_task["status"] in ACTIVE_STATUSES
+        or existing_task["status"] == "cancelled"
+    ):
         raise conflict_exception("This upload id is already in use")
 
     name = clean_filename(file.filename)
     # Registered before the slow parts, so that it can be cancelled in any phase
-    transfer_id = transfer_manager.start_task(
-        name, current_user.username, str(task_id) if task_id else None
-    )
+    if existing_task:
+        transfer_id = task_id_str
+    else:
+        transfer_id = transfer_manager.start_task(
+            name, current_user.username, task_id_str
+        )
     # The client's name never becomes part of a path on this machine
     file_path = os.path.join(TEMP_DIR, uuid.uuid4().hex)
 
@@ -114,8 +132,32 @@ async def upload_file(
             raise http_exception(400, "Empty files can't be stored.")
 
         file_hash = hash_sha256.hexdigest()
-        if reason := await duplicate_message(file_hash, current_user.id):
-            raise conflict_exception(reason)
+        existing = await file_collection.find_one(
+            {"hash": file_hash, "owner_id": current_user.id}
+        )
+        if existing:
+            if _is_same_upload(existing, task_id_str):
+                if saved_folder_id := existing.get("folder_id"):
+                    try:
+                        affected = await get_ancestor_folder_ids(
+                            saved_folder_id, current_user.id
+                        )
+                        await refresh_sizes(affected, current_user.id)
+                    except PyMongoError:
+                        logger.exception(
+                            "Could not refresh folder sizes on retry of %s",
+                            existing["_id"],
+                        )
+                await transfer_manager.mark_recovered_completed(transfer_id)
+                return FileInDB(**_public_file_doc(existing))
+            raise conflict_exception(_format_duplicate(existing))
+
+        if existing_task:
+            if not transfer_manager.reset_failed_task(
+                transfer_id, current_user.username, name
+            ):
+                raise conflict_exception("This upload id is already in use")
+
         transfer_manager.check_cancelled(transfer_id)
 
         document = await store_file(
@@ -283,11 +325,21 @@ async def restore_file_from_bin(
     update = {"is_deleted": False, "deleted_at": None}
     folder_id = file_doc.get("folder_id")
     moved_to_root = not await is_live_folder(folder_id, current_user.id)
+    affected: list[str] = []
     if moved_to_root:  # Its folder is gone; don't restore it to nowhere
         update["folder_id"] = None
+        affected = await get_ancestor_folder_ids(folder_id, current_user.id)
+        await mark_sizes_dirty(affected, current_user.id)
     await file_collection.update_one({"_id": file_doc["_id"]}, {"$set": update})
     if moved_to_root:
-        await propagate_size_change(folder_id, -file_doc["size"], current_user.id)
+        if affected:
+            try:
+                await refresh_sizes(affected, current_user.id)
+            except PyMongoError:
+                logger.exception(
+                    "Could not refresh folder sizes after restoring %s; leaving size_dirty set",
+                    file_doc["_id"],
+                )
         return {"message": "File restored to My Drive"}
     return {"message": "File restored"}
 

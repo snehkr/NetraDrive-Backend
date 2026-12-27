@@ -2,6 +2,7 @@ from typing import Optional
 
 from bson import ObjectId
 from pymongo.collation import Collation
+from pymongo.errors import PyMongoError
 
 from app.database import file_collection, folder_collection
 from app.utils.exceptions import conflict_exception, forbidden_exception, not_found_exception
@@ -117,13 +118,29 @@ async def bin_folder(folder_id: str, owner_id: ObjectId):
 
     The whole batch shares one timestamp. Items that were already in the bin
     keep their older one, which is how `restore_folder` tells them apart.
+    Files and subfolders are binned before the root folder, and `pending_bin_at`
+    preserves the batch timestamp across retries if interrupted mid-way.
     """
+    root_oid = ObjectId(folder_id)
+    root = await folder_collection.find_one(
+        {"_id": root_oid, "owner_id": owner_id}, {"pending_bin_at": 1, "is_deleted": 1}
+    )
+    if not root or root.get("is_deleted"):
+        return
+    batch_at = root.get("pending_bin_at") or utcnow()
+    await folder_collection.update_one(
+        {"_id": root_oid, "owner_id": owner_id, "is_deleted": False},
+        {"$set": {"pending_bin_at": batch_at}},
+    )
+
     subfolder_ids, file_ids = await get_all_nested_children(folder_id, owner_id)
-    update = {"$set": {"is_deleted": True, "deleted_at": utcnow()}}
+    update = {"$set": {"is_deleted": True, "deleted_at": batch_at}}
     for collection, ids in (
-        (folder_collection, [folder_id, *subfolder_ids]),
         (file_collection, file_ids),
+        (folder_collection, subfolder_ids),
     ):
+        if not ids:
+            continue
         await collection.update_many(
             {
                 "_id": {"$in": [ObjectId(i) for i in ids]},
@@ -132,6 +149,13 @@ async def bin_folder(folder_id: str, owner_id: ObjectId):
             },
             update,
         )
+    await folder_collection.update_one(
+        {"_id": root_oid, "owner_id": owner_id, "is_deleted": False},
+        {
+            "$set": {"is_deleted": True, "deleted_at": batch_at},
+            "$unset": {"pending_bin_at": ""},
+        },
+    )
 
 
 async def restore_folder(folder: dict, owner_id: ObjectId):
@@ -139,7 +163,8 @@ async def restore_folder(folder: dict, owner_id: ObjectId):
     Bring back a folder and what was binned together with it.
 
     If its old location is gone it returns to the root, and if its name was
-    reused in the meantime it gets a numbered one.
+    reused in the meantime it gets a numbered one. Children are restored before
+    the root folder so an interrupted restore can be safely retried.
     """
     folder_id = str(folder["_id"])
     old_parent = folder.get("parent_id")
@@ -157,6 +182,22 @@ async def restore_folder(folder: dict, owner_id: ObjectId):
         contents["deleted_at"] = {"$gte": folder["deleted_at"]}
     restored = {"$set": {"is_deleted": False, "deleted_at": None}}
 
+    affected: list[str] = []
+    if parent_id != old_parent and old_parent:
+        affected = await get_ancestor_folder_ids(old_parent, owner_id)
+        await mark_sizes_dirty(affected, owner_id)
+
+    # Restore contents first so the root stays is_deleted=True until complete.
+    for collection, ids in (
+        (file_collection, file_ids),
+        (folder_collection, subfolder_ids),
+    ):
+        if not ids:
+            continue
+        await collection.update_many(
+            {**contents, "_id": {"$in": [ObjectId(i) for i in ids]}}, restored
+        )
+
     await folder_collection.update_one(
         {"_id": folder["_id"]},
         {
@@ -168,17 +209,12 @@ async def restore_folder(folder: dict, owner_id: ObjectId):
             }
         },
     )
-    for collection, ids in (
-        (folder_collection, subfolder_ids),
-        (file_collection, file_ids),
-    ):
-        await collection.update_many(
-            {**contents, "_id": {"$in": [ObjectId(i) for i in ids]}}, restored
-        )
 
-    if parent_id != old_parent:
-        size = await calculate_folder_size(folder_id, owner_id)
-        await propagate_size_change(old_parent, -size, owner_id)
+    if affected:
+        try:
+            await refresh_sizes(affected, owner_id)
+        except PyMongoError:
+            pass  # size_dirty remains persisted for repair_pending_sizes()
 
 
 # --- Sizes ---
@@ -207,8 +243,24 @@ async def propagate_size_change(
     )
 
 
+def _unique_folder_ids(ids) -> list[str]:
+    return list(dict.fromkeys(str(i) for i in ids if i))
+
+
+async def mark_sizes_dirty(ids, owner_id: ObjectId) -> list[str]:
+    """Persist pending size reconciliation for the given folders."""
+    folder_ids = _unique_folder_ids(ids)
+    if not folder_ids:
+        return []
+    await folder_collection.update_many(
+        {"_id": {"$in": [ObjectId(fid) for fid in folder_ids]}, "owner_id": owner_id},
+        {"$set": {"size_dirty": True}},
+    )
+    return folder_ids
+
+
 async def refresh_sizes(ids, owner_id: ObjectId):
-    for folder_id in ids:
+    for folder_id in _unique_folder_ids(ids):
         size = await calculate_folder_size(folder_id, owner_id)
         await folder_collection.update_one(
             {"_id": ObjectId(folder_id), "owner_id": owner_id},
@@ -217,5 +269,21 @@ async def refresh_sizes(ids, owner_id: ObjectId):
 
 
 async def repair_pending_sizes():
+    """Recalculate every dirty folder and all of its ancestors per owner."""
+    from app.services.mutations import owner_lock
+
+    dirty_by_owner: dict[ObjectId, list[str]] = {}
     async for folder in folder_collection.find({"size_dirty": True}, {"owner_id": 1}):
-        await refresh_sizes([str(folder["_id"])], folder["owner_id"])
+        dirty_by_owner.setdefault(folder["owner_id"], []).append(str(folder["_id"]))
+
+    for owner_id, dirty_ids in dirty_by_owner.items():
+        async with owner_lock(owner_id):
+            affected: list[str] = []
+            seen: set[str] = set()
+            for folder_id in _unique_folder_ids(dirty_ids):
+                for ancestor_id in await get_ancestor_folder_ids(folder_id, owner_id):
+                    if ancestor_id not in seen:
+                        seen.add(ancestor_id)
+                        affected.append(ancestor_id)
+            if affected:
+                await refresh_sizes(affected, owner_id)

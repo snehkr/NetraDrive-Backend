@@ -5,6 +5,7 @@ import time
 import uuid
 from typing import Optional
 
+from pymongo.errors import PyMongoError
 import aiofiles
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
@@ -125,6 +126,7 @@ async def process_url_download(
     """
     file_path = os.path.join(TEMP_DOWNLOAD_DIR, uuid.uuid4().hex)
 
+    saved = False
     try:
         transfer_manager.check_cancelled(job_id)
         await transfer_manager.begin_phase(job_id, "downloading")
@@ -150,13 +152,25 @@ async def process_url_download(
             owner,
             task_id=job_id,
         )
-        await update_job(job_id, status="completed", file_id=document["_id"])
+        saved = True
+        try:
+            await update_job(job_id, status="completed", file_id=document["_id"])
+        except PyMongoError:
+            # Never downgrade a saved upload back to failed.
+            logger.exception(
+                "URL upload %s saved file %s, but marking upload_job completed failed",
+                job_id,
+                document["_id"],
+            )
 
     except TransferCancelled:
         await transfer_manager.finish_task(job_id, "cancelled")
         await update_job(job_id, status="cancelled")
 
     except Exception as e:
+        if saved:
+            logger.exception("URL upload %s failed after file was saved", job_id)
+            return
         if isinstance(e, httpx.HTTPError):
             error = "The connection to that server failed."
         else:

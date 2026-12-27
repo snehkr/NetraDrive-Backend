@@ -19,8 +19,10 @@ from app.models.user import UserInDB
 from app.services import thumbnail_service
 from app.services.folder_service import (
     get_all_nested_children,
+    get_ancestor_folder_ids,
     is_live_folder,
-    propagate_size_change,
+    mark_sizes_dirty,
+    refresh_sizes,
 )
 from app.services.mutations import owner_lock
 from app.services.telegram_service import DELETE_BATCH, telegram_service
@@ -41,17 +43,68 @@ def guess_mime_type(declared: Optional[str], file_name: str) -> str:
     return mimetypes.guess_type(file_name)[0] or "application/octet-stream"
 
 
-async def duplicate_message(file_hash: str, owner_id: ObjectId) -> Optional[str]:
-    """Why this content can't be stored again, or None if it is new."""
-    existing = await file_collection.find_one({"hash": file_hash, "owner_id": owner_id})
-    if not existing:
-        return None
+def _format_duplicate(existing: dict) -> str:
     if existing.get("is_deleted"):
         return (
             f'This file is already in your bin as "{existing["name"]}". '
             "Restore it instead of uploading it again."
         )
     return f'You already have this file, saved as "{existing["name"]}".'
+
+
+async def duplicate_message(file_hash: str, owner_id: ObjectId) -> Optional[str]:
+    """Why this content can't be stored again, or None if it is new."""
+    existing = await file_collection.find_one({"hash": file_hash, "owner_id": owner_id})
+    return _format_duplicate(existing) if existing else None
+
+
+def _public_file_doc(doc: dict) -> dict:
+    return {k: v for k, v in doc.items() if k != "upload_task_id"}
+
+
+def _is_same_upload(existing: Optional[dict], task_id: Optional[str]) -> bool:
+    return bool(
+        existing
+        and not existing.get("is_deleted")
+        and task_id
+        and existing.get("upload_task_id") == task_id
+    )
+
+
+async def _reconcile_saved_upload(
+    affected: list[str], owner_id: ObjectId, file_id: ObjectId
+):
+    if not affected:
+        return
+    try:
+        await refresh_sizes(affected, owner_id)
+    except PyMongoError:
+        # Pending size_dirty flags remain persisted for repair_pending_sizes().
+        logger.exception(
+            "File %s was saved, but folder size refresh failed; "
+            "leaving size_dirty flags for recovery",
+            file_id,
+        )
+
+
+async def _best_effort_refresh(affected: list[str], owner_id: ObjectId):
+    if not affected:
+        return
+    try:
+        await refresh_sizes(affected, owner_id)
+    except PyMongoError:
+        logger.warning(
+            "Could not clear size_dirty flags immediately; recovery will reconcile them"
+        )
+
+
+async def _delete_duplicate_message(message_id: int, keep_message_id: int):
+    if message_id == keep_message_id:
+        return
+    try:
+        await telegram_service.delete_messages([message_id])
+    except Exception:
+        logger.exception("Orphaned duplicate Telegram message %s", message_id)
 
 
 async def store_file(
@@ -74,34 +127,79 @@ async def store_file(
     task_id = response["task_id"]
     message_id = response["result"]["message_id"]
     inserted = False
+    saved_document: Optional[dict] = None
+    duplicate_of: Optional[dict] = None
+    affected: list[str] = []
     try:
         # Never hold the metadata lock while waiting for a large transfer.
         async with owner_lock(owner.id):
-            if reason := await duplicate_message(file_hash, owner.id):
-                raise conflict_exception(reason)
-            if not await is_live_folder(folder_id, owner.id):
-                folder_id = None
-            transfer_manager.check_cancelled(task_id)
-            transfer_manager.tasks[task_id]["committing"] = True
-            document = FileInDB(
-                name=name, mime_type=mime_type, hash=file_hash, size=size,
-                folder_id=folder_id, owner_id=owner.id,
-                tg_chat_id=response["result"]["chat_id"], tg_message_id=message_id,
-            ).model_dump(by_alias=True)
-            try:
-                await file_collection.insert_one(document)
-            except DuplicateKeyError:
-                raise conflict_exception("This file is already in your drive.")
-            except PyMongoError:
-                # A dropped acknowledgement can mean the insert succeeded.
-                # Never discard the only stored copy if the outcome is unknown.
+            existing_by_hash = await file_collection.find_one(
+                {"hash": file_hash, "owner_id": owner.id}
+            )
+            if existing_by_hash:
+                if _is_same_upload(existing_by_hash, task_id):
+                    saved_document = existing_by_hash
+                    duplicate_of = existing_by_hash
+                    inserted = True
+                else:
+                    raise conflict_exception(_format_duplicate(existing_by_hash))
+            else:
+                if not await is_live_folder(folder_id, owner.id):
+                    folder_id = None
+                transfer_manager.check_cancelled(task_id)
+                if task := transfer_manager.tasks.get(task_id):
+                    task["committing"] = True
+
+                # Persist pending reconciliation before inserting so any outage
+                # after insertion can be repaired cleanly from persisted files.
+                affected = await get_ancestor_folder_ids(folder_id, owner.id)
+                await mark_sizes_dirty(affected, owner.id)
+
+                document = FileInDB(
+                    name=name, mime_type=mime_type, hash=file_hash, size=size,
+                    folder_id=folder_id, owner_id=owner.id,
+                    tg_chat_id=response["result"]["chat_id"], tg_message_id=message_id,
+                ).model_dump(by_alias=True)
+                to_insert = {**document, "upload_task_id": task_id}
+                try:
+                    await file_collection.insert_one(to_insert)
+                    saved_document = document
+                except DuplicateKeyError:
+                    existing = await file_collection.find_one(
+                        {"hash": file_hash, "owner_id": owner.id}
+                    )
+                    if _is_same_upload(existing, task_id):
+                        saved_document = existing
+                        duplicate_of = existing
+                    else:
+                        await _best_effort_refresh(affected, owner.id)
+                        raise conflict_exception("This file is already in your drive.")
+                except PyMongoError:
+                    # A dropped acknowledgement can mean the insert succeeded.
+                    # Never discard the only stored copy if the outcome is unknown.
+                    inserted = True
+                    existing = await file_collection.find_one({"_id": document["_id"]})
+                    if not existing:
+                        inserted = False
+                        await _best_effort_refresh(affected, owner.id)
+                        raise
+                    saved_document = existing
                 inserted = True
-                existing = await file_collection.find_one({"_id": document["_id"]})
-                if not existing:
-                    inserted = False
-                    raise
-            inserted = True
-            await propagate_size_change(folder_id, size, owner.id)
+
+            # Recompute ancestors from persisted files (idempotent, never $inc).
+            saved_folder_id = saved_document.get("folder_id")
+            if saved_folder_id and (duplicate_of or saved_folder_id not in affected):
+                try:
+                    extra = await get_ancestor_folder_ids(saved_folder_id, owner.id)
+                    await mark_sizes_dirty(extra, owner.id)
+                    affected = list(dict.fromkeys([*affected, *extra]))
+                except PyMongoError:
+                    logger.exception(
+                        "Could not mark ancestors dirty for recovered file %s",
+                        saved_document["_id"],
+                    )
+
+            await _reconcile_saved_upload(affected, owner.id, saved_document["_id"])
     except Exception as exc:
         if not inserted:
             try:
@@ -116,16 +214,21 @@ async def store_file(
             )
         raise
 
+    if duplicate_of is not None:
+        await _delete_duplicate_message(message_id, duplicate_of["tg_message_id"])
+
     await transfer_manager.finish_task(task_id, "completed")
-    await thumbnail_service.create_from_path(document["_id"], path, mime_type, size)
-    return document
+    public_doc = _public_file_doc(saved_document)
+    await thumbnail_service.create_from_path(public_doc["_id"], path, mime_type, size)
+    return public_doc
 
 
 async def _delete_files(files: list[dict], owner_id: ObjectId):
     """Commit each acknowledged Telegram batch before starting another.
 
     The caller holds the owner lock. Interrupted batches stay in the bin for
-    idempotent retry and cannot be restored as working files.
+    idempotent retry and cannot be restored as working files. Ancestor folders
+    are marked dirty before deleting DB file records so totals always reconcile.
     """
     if any(not f.get("is_deleted") for f in files):
         raise conflict_exception("A file is outside the bin. Refresh before deleting.")
@@ -145,15 +248,20 @@ async def _delete_files(files: list[dict], owner_id: ObjectId):
             raise http_exception(
                 502, "Storage deletion was interrupted. Some files may already be gone. Retry deletion."
             )
+
+        affected: list[str] = []
+        seen: set[str] = set()
+        for parent in {f.get("folder_id") for f in batch if f.get("folder_id")}:
+            for ancestor_id in await get_ancestor_folder_ids(parent, owner_id):
+                if ancestor_id not in seen:
+                    seen.add(ancestor_id)
+                    affected.append(ancestor_id)
+        await mark_sizes_dirty(affected, owner_id)
+
         await thumbnail_collection.delete_many({"_id": {"$in": ids}})
         await shared_link_collection.delete_many({"file_id": {"$in": [str(i) for i in ids]}})
         await file_collection.delete_many(query)
-        sizes = {}
-        for f in batch:
-            parent = f.get("folder_id")
-            sizes[parent] = sizes.get(parent, 0) + f["size"]
-        for parent, size in sizes.items():
-            await propagate_size_change(parent, -size, owner_id)
+        await _best_effort_refresh(affected, owner_id)
 
 
 async def delete_file_permanently(file_doc: dict, owner_id: ObjectId):
@@ -175,7 +283,14 @@ async def delete_folder_permanently(folder: dict, owner_id: ObjectId) -> int:
         {"_id": {"$in": [ObjectId(i) for i in file_ids]}, "owner_id": owner_id}
     ).to_list(None)
     await _delete_files(files, owner_id)
+    parent_id = folder.get("parent_id")
+    parent_ancestors = (
+        await get_ancestor_folder_ids(parent_id, owner_id) if parent_id else []
+    )
+    if parent_ancestors:
+        await mark_sizes_dirty(parent_ancestors, owner_id)
     await folder_collection.delete_many({**tree, "is_deleted": True})
+    await _best_effort_refresh(parent_ancestors, owner_id)
     return len(files)
 
 
