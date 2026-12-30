@@ -18,10 +18,12 @@ from app.services.folder_service import (
     get_ancestor_folder_ids,
     get_descendant_folder_ids,
     mark_sizes_dirty,
+    parent_or_root,
     refresh_sizes,
 )
 from app.services.streaming import stream_response
 from app.services.telegram_service import telegram_service
+from app.services.transfer_manager import transfer_manager
 from app.utils.exceptions import (
     conflict_exception,
     http_exception,
@@ -99,6 +101,13 @@ async def search_files_and_folders(
     }
 
 
+async def update_caption(message_id: int, name: str):
+    try:
+        await telegram_service.edit_message_caption(message_id, name)
+    except Exception as e:  # Cosmetic; the rename itself already worked
+        logger.warning("Could not update a Telegram caption: %s", e)
+
+
 @router.put("/{item_type}/{item_id}/rename")
 async def rename_item(
     item_type: ItemType,
@@ -122,14 +131,12 @@ async def rename_item(
     except DuplicateKeyError:
         raise conflict_exception(NAME_TAKEN)
 
-    # If it's a file, also update the caption in Telegram for consistency
+    # If it's a file, also update the caption in Telegram for consistency. Not
+    # awaited: Telegram can take a minute, and we hold the user's lock.
     if not item_type.is_folder:
-        try:
-            await telegram_service.edit_message_caption(
-                item["tg_message_id"], request.new_name
-            )
-        except Exception as e:  # Cosmetic; the rename itself already worked
-            logger.warning("Could not update a Telegram caption: %s", e)
+        transfer_manager.fire_bg_task(
+            update_caption(item["tg_message_id"], request.new_name)
+        )
 
     return message
 
@@ -152,7 +159,7 @@ async def move_item(
     if item.get("is_deleted"):
         raise conflict_exception("Restore this item before moving it.")
     old_parent_id = item.get(parent_key)
-    target_id = request.new_parent_id or None
+    target_id = parent_or_root(request.new_parent_id)
     message = {"message": f"{item_type.label} moved successfully."}
     if target_id == old_parent_id:
         return message

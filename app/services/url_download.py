@@ -22,10 +22,20 @@ class UnsafeURLError(ValueError):
     """The URL points somewhere the server must not connect to."""
 
 
+# IPv6 ranges that lead to the IPv4 address in their last 32 bits: mapped,
+# IPv4-compatible and NAT64
+IPV4_IN_IPV6 = [
+    ipaddress.ip_network(n) for n in ("::ffff:0:0/96", "::/96", "64:ff9b::/96")
+]
+
+
 def is_public_address(address: str) -> bool:
     ip = ipaddress.ip_address(address)
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
+    if ip.version == 6:
+        if any(ip in network for network in IPV4_IN_IPV6):
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        elif ip.is_site_local:
+            return False
     return ip.is_global and not ip.is_multicast
 
 

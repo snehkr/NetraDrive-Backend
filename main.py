@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import shutil
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -32,12 +33,30 @@ from app.routes import (
 from app.services.folder_service import repair_pending_sizes
 from app.services.storage_service import empty_bin
 from app.services.telegram_service import telegram_service
+from app.utils.body_guard import BodyGuard
 from app.utils.time_utils import utcnow
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
 )
 logger = logging.getLogger("netradrive")
+
+
+class HideTokens(logging.Filter):
+    """Signed URLs open a file without a login, so keep them out of the log."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                re.sub(r"([?&]token=)[^&\s]+", r"\1[hidden]", a)
+                if isinstance(a, str)
+                else a
+                for a in record.args
+            )
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(HideTokens())
 
 PURGE_INTERVAL_SECONDS = 6 * 60 * 60
 
@@ -52,11 +71,15 @@ async def purge_bins_forever():
                 *await file_collection.distinct("owner_id", expired),
                 *await folder_collection.distinct("owner_id", expired),
             }
-            for owner_id in owners:
-                count = await empty_bin(owner_id, before=cutoff)
-                logger.info("Purged %d expired file(s) from a bin", count)
         except Exception:
             logger.exception("Bin purge failed; it will run again later")
+            owners = set()
+        for owner_id in owners:
+            try:
+                count = await empty_bin(owner_id, before=cutoff)
+                logger.info("Purged %d expired file(s) from a bin", count)
+            except Exception:  # Must not stop the purge for everyone else
+                logger.exception("Could not purge the bin of user %s", owner_id)
         await asyncio.sleep(PURGE_INTERVAL_SECONDS)
 
 
@@ -92,6 +115,9 @@ app = FastAPI(
     version="1.1.0",
     lifespan=lifespan,
 )
+
+# Added before CORS, so that the browser can read its refusals too
+app.add_middleware(BodyGuard)
 
 # CORS Middleware
 app.add_middleware(

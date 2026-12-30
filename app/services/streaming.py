@@ -11,10 +11,16 @@ from app.utils.filenames import content_disposition
 
 logger = logging.getLogger(__name__)
 
-# Types a browser would execute. They are user-supplied, so they open in a
-# sandbox: no scripts, no access to the API's origin.
-ACTIVE_TYPES = ("text/html", "application/xhtml+xml", "image/svg+xml", "text/xml",
-                "application/xml")
+
+def can_run_scripts(mime_type: str) -> bool:
+    """HTML, and every kind of XML: browsers run scripts in any of them."""
+    kind = mime_type.split(";")[0].strip().lower()
+    return kind.endswith(("html", "xml", "/xsl"))
+
+
+def etag_matches(header: str, etag: str) -> bool:
+    tags = [t.strip().removeprefix("W/") for t in header.split(",")]
+    return etag in tags or "*" in tags
 
 
 def parse_range(header: Optional[str], size: int) -> Optional[tuple[int, int]]:
@@ -51,13 +57,30 @@ async def stream_response(
     """Serve a stored file straight from Telegram, honouring Range requests."""
     size = file_doc["size"]
     mime_type = file_doc["mime_type"]
+    # A file's contents never change, so its id is enough for browsers to resume
+    # a download that broke off, or to reuse what they already have.
+    etag = f'"{file_doc["_id"]}"'
+    headers = {
+        "ETag": etag,
+        "Cache-Control": cache_control,
+        "Content-Disposition": content_disposition(disposition, file_doc["name"]),
+    }
+    if etag_matches(request.headers.get("if-none-match", ""), etag):
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+
+    range_header = request.headers.get("range")
+    if request.headers.get("if-range", etag) != etag:
+        range_header = None  # Part of something else; start over
     try:
-        byte_range = parse_range(request.headers.get("range"), size)
+        byte_range = parse_range(range_header, size)
     except ValueError:
         return Response(
             status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
             headers={"Content-Range": f"bytes */{size}"},
         )
+
+    if telegram_service.is_busy():
+        raise http_exception(503, "Too many files are being opened. Try again shortly.")
 
     # Look the message up first: once the body starts, it's too late for a 404
     try:
@@ -71,16 +94,15 @@ async def stream_response(
     start, end = byte_range or (0, size - 1)
     status_code = 206 if byte_range else 200
     content_length = 0 if size == 0 else (end - start + 1)
-    headers = {
-        "Content-Disposition": content_disposition(disposition, file_doc["name"]),
+    headers |= {
         "Content-Length": str(content_length),
         "Accept-Ranges": "bytes",
-        "Cache-Control": cache_control,
         "X-Content-Type-Options": "nosniff",
     }
     if byte_range:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-    if mime_type.split(";")[0].strip().lower() in ACTIVE_TYPES:
+    if can_run_scripts(mime_type):
+        # Files are user-supplied: no scripts, no access to the API's origin
         headers["Content-Security-Policy"] = "sandbox"
 
     if request.method == "HEAD" or content_length == 0:

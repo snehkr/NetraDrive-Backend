@@ -1,3 +1,4 @@
+from datetime import timedelta
 from typing import Optional
 
 from bson import ObjectId
@@ -11,6 +12,11 @@ from app.utils.time_utils import utcnow
 # NOTE: `_id` is an ObjectId while `parent_id` / `folder_id` hold its string
 # form. A $graphLookup from `_id` to `parent_id` therefore never matches, so the
 # tree is walked level by level with converted ids.
+
+
+def parent_or_root(folder_id: Optional[str]) -> Optional[str]:
+    """Clients call the top level "root" (or leave it out); it is stored as None."""
+    return None if folder_id in (None, "", "root") else folder_id
 
 
 async def get_descendant_folder_ids(folder_id: str, owner_id: ObjectId) -> list[str]:
@@ -127,7 +133,11 @@ async def bin_folder(folder_id: str, owner_id: ObjectId):
     )
     if not root or root.get("is_deleted"):
         return
-    batch_at = root.get("pending_bin_at") or utcnow()
+    batch_at = root.get("pending_bin_at")
+    # A stamp from long ago belongs to an attempt nobody retried. Reusing it
+    # would make this folder look old enough to be purged right away.
+    if not batch_at or utcnow() - batch_at > timedelta(days=1):
+        batch_at = utcnow()
     await folder_collection.update_one(
         {"_id": root_oid, "owner_id": owner_id, "is_deleted": False},
         {"$set": {"pending_bin_at": batch_at}},

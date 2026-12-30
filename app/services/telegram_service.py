@@ -17,6 +17,11 @@ from app.utils.progress import progress
 logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 1024 * 1024  # Pyrogram streams in 1 MiB chunks
+# While streaming: how long a client may take for a chunk before it loses its
+# slot, and after how many chunks a fast one goes to the back of the queue
+SLOW_CLIENT_SECONDS = 2.0
+TURN_CHUNKS = 32
+MAX_OPEN_STREAMS = 100  # A waiting stream keeps a chunk or two in memory
 CAPTION_LIMIT = 1024
 DELETE_BATCH = 100  # Telegram accepts at most 100 ids per delete call
 MESSAGE_CACHE_SIZE = 256
@@ -55,6 +60,7 @@ class TelegramService:
         self.chat_id = settings.telegram_storage_chat_id
         # Avoid an extra Telegram RPC round-trip on every Range seek.
         self._message_cache: OrderedDict[int, tuple[float, Message]] = OrderedDict()
+        self.open_streams = 0
 
     def _get_cached_message(self, message_id: int) -> Optional[Message]:
         entry = self._message_cache.get(message_id)
@@ -90,12 +96,13 @@ class TelegramService:
             self.client = _build_client()
 
         if not self.client.is_connected:
-            backend = getattr(pyrogram_aes._crypto_backend, "__name__", "unknown")
+            # Private, and only for the log: it may be gone in another version
+            backend = getattr(pyrogram_aes, "_crypto_backend", None)
             logger.info(
                 "Connecting Kurigram %s (layer %s, crypto=%s, in-memory)...",
                 pyrogram.__version__,
                 raw.all.layer,
-                backend,
+                getattr(backend, "__name__", "unknown"),
             )
             await self.client.start()
 
@@ -176,26 +183,72 @@ class TelegramService:
     ) -> AsyncGenerator[bytes, None]:
         """
         Yields bytes start_byte..end_byte (inclusive) directly from Telegram.
+
+        Everyone shares a few transmission slots, while a paused video or a slow
+        phone can keep a stream open for hours. So a client that falls behind
+        gives its slot back and gets chunks one by one until it catches up, and
+        long downloads take turns.
         """
         remaining = end_byte - start_byte + 1
         if remaining <= 0:
             return
-        first_chunk = start_byte // CHUNK_SIZE
-        chunk_count = end_byte // CHUNK_SIZE - first_chunk + 1
+        next_chunk = start_byte // CHUNK_SIZE
+        last_chunk = end_byte // CHUNK_SIZE
         skip = start_byte % CHUNK_SIZE
 
-        # aclosing: an open stream holds one of the few transmission slots, so
-        # it has to be released the moment the client goes away.
-        async with aclosing(
-            self._require_client().stream_media(message, limit=chunk_count, offset=first_chunk)
-        ) as stream:
-            async for chunk in stream:
+        source = closing = timer = None
+        turn = 0  # Chunks left before the slot goes to whoever waits for one
+        keeps_up = True
+
+        def give_slot_back():
+            nonlocal source, closing
+            closing = asyncio.create_task(source.aclose())
+            source = None
+
+        self.open_streams += 1
+        try:
+            while remaining > 0 and next_chunk <= last_chunk:
+                if source is None:
+                    turn = min(TURN_CHUNKS if keeps_up else 1, last_chunk - next_chunk + 1)
+                    source = self._require_client().stream_media(
+                        message, limit=turn, offset=next_chunk
+                    )
+                chunk = await anext(source, None)
+                if chunk is None:
+                    return  # Telegram holds less than we recorded
+                next_chunk += 1
+                turn -= 1
+                if turn == 0:
+                    await source.aclose()
+                    source = None
                 chunk = chunk[skip : skip + remaining]
                 skip = 0
                 remaining -= len(chunk)
+
+                sent_at = time.monotonic()
+                if source:
+                    timer = asyncio.get_running_loop().call_later(
+                        SLOW_CLIENT_SECONDS, give_slot_back
+                    )
                 yield chunk
-                if remaining <= 0:
-                    break
+                keeps_up = time.monotonic() - sent_at < SLOW_CLIENT_SECONDS
+                if timer:
+                    timer.cancel()
+                if closing:
+                    await closing
+                    closing = None
+        finally:
+            self.open_streams -= 1
+            if timer:
+                timer.cancel()
+            if closing:
+                await closing
+            if source:
+                await source.aclose()
+
+    def is_busy(self) -> bool:
+        """Past this, more streams could use up the server's memory."""
+        return self.open_streams >= MAX_OPEN_STREAMS
 
     async def read_file(self, message: Message, size: int) -> bytes:
         """Load a (small) file into memory."""

@@ -3,6 +3,7 @@ import json
 import logging
 import time
 import uuid
+from contextlib import contextmanager
 from typing import Coroutine, Dict, Optional
 
 from app.database import progress_collection
@@ -75,26 +76,12 @@ class TransferManager:
     # -------------------------
     async def run_task(self, task_id: str, coro: Coroutine, *, defer_completion=False):
         try:
-            async with self.semaphore:
-                return await self._execute_task(task_id, coro, defer_completion)
-        finally:
-            coro.close()  # No-op if it ran; avoids a leak if it never did
-
-    async def _execute_task(self, task_id: str, coro: Coroutine, defer_completion: bool):
-        task = self.tasks.get(task_id)
-        if not task:
-            return {"task_id": task_id, "status": "not_found"}
-
-        task["runner"] = asyncio.current_task()
-        try:
-            self.check_cancelled(task_id)
-            await self.begin_phase(task_id, "in_progress")
-            result = await coro
-        except asyncio.CancelledError:
-            if cancel_manager.is_cancelled(task_id):
-                await self.finish_task(task_id, "cancelled")
-                return {"task_id": task_id, "status": "cancelled"}
-            raise
+            if task_id not in self.tasks:
+                return {"task_id": task_id, "status": "not_found"}
+            with self.interruptible(task_id):
+                async with self.semaphore:
+                    await self.begin_phase(task_id, "in_progress")
+                    result = await coro
         except TransferCancelled:
             await self.finish_task(task_id, "cancelled")
             return {"task_id": task_id, "status": "cancelled"}
@@ -103,7 +90,7 @@ class TransferManager:
             await self.finish_task(task_id, "failed", str(e))
             return {"task_id": task_id, "status": "failed", "error": str(e)}
         finally:
-            task.pop("runner", None)
+            coro.close()  # No-op if it ran; avoids a leak if it never did
 
         if not defer_completion:
             await self.finish_task(task_id, "completed")
@@ -116,6 +103,24 @@ class TransferManager:
     def check_cancelled(task_id: str):
         if cancel_manager.is_cancelled(task_id):
             raise TransferCancelled()
+
+    @contextmanager
+    def interruptible(self, task_id: str):
+        """
+        Lets `cancel_task` interrupt whatever this block is waiting for: a free
+        slot, a server that stopped answering. Raises TransferCancelled then.
+        """
+        self.check_cancelled(task_id)
+        task = self.tasks[task_id]
+        task["runner"] = asyncio.current_task()
+        try:
+            yield
+        except asyncio.CancelledError:
+            if not cancel_manager.is_cancelled(task_id):
+                raise  # Not ours: the server is shutting down
+            raise TransferCancelled() from None
+        finally:
+            task.pop("runner", None)
 
     async def begin_phase(self, task_id: str, status: str):
         """Start (or restart) counting progress under a new status."""
@@ -170,7 +175,10 @@ class TransferManager:
     async def _cleanup_task(self, task_id: str, delay: int = 600):
         """Remove a finished task from memory after `delay` seconds (default 10 min)."""
         await asyncio.sleep(delay)
-        self.tasks.pop(task_id, None)
+        # A retry reuses the id, so by now this may be a running transfer again
+        task = self.tasks.get(task_id)
+        if task and task["status"] not in ACTIVE_STATUSES:
+            del self.tasks[task_id]
 
     # -------------------------------------------------------------
     # THROTTLE PROGRESS TO PREVENT EVENT LOOP DEADLOCK

@@ -1,21 +1,27 @@
+import asyncio
 import hashlib
 import logging
 import os
 import time
 import uuid
+from contextlib import asynccontextmanager
 from typing import Optional
 
-from pymongo.errors import PyMongoError
 import aiofiles
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from pymongo.errors import PyMongoError
 
 from app.auth.auth import get_current_user
 from app.config import settings
 from app.database import upload_job_collection
 from app.models.file import UploadJob, URLUploadRequest, URLUploadResponse
 from app.models.user import UserInDB
-from app.services.folder_service import check_folder_ownership, is_live_folder
+from app.services.folder_service import (
+    check_folder_ownership,
+    is_live_folder,
+    parent_or_root,
+)
 from app.services.storage_service import (
     duplicate_message,
     guess_mime_type,
@@ -40,6 +46,21 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 TEMP_DOWNLOAD_DIR = "temp_downloads"
 os.makedirs(TEMP_DOWNLOAD_DIR, exist_ok=True)
+
+# Links handled at once, over all users. Each can take max_upload_bytes of disk
+# until it is stored; the others wait as "queued".
+MAX_LINKS = 3
+_link_slots = asyncio.Semaphore(MAX_LINKS)
+
+
+@asynccontextmanager
+async def link_slot(job_id: str):
+    with transfer_manager.interruptible(job_id):
+        await _link_slots.acquire()
+    try:
+        yield
+    finally:
+        _link_slots.release()
 
 
 async def update_job(job_id: str, **fields):
@@ -128,30 +149,31 @@ async def process_url_download(
 
     saved = False
     try:
-        transfer_manager.check_cancelled(job_id)
-        await transfer_manager.begin_phase(job_id, "downloading")
-        name, declared_type, file_hash, size = await download_to_disk(
-            url, file_path, job_id
-        )
+        async with link_slot(job_id):
+            with transfer_manager.interruptible(job_id):
+                await transfer_manager.begin_phase(job_id, "downloading")
+                name, declared_type, file_hash, size = await download_to_disk(
+                    url, file_path, job_id
+                )
 
-        await update_job(
-            job_id, status="processing", progress_percent=100, transferred_bytes=size
-        )
-        if reason := await duplicate_message(file_hash, owner.id):
-            raise ValueError(reason)
-        if not await is_live_folder(folder_id, owner.id):
-            folder_id = None  # Binned while we were downloading
+            await update_job(
+                job_id, status="processing", progress_percent=100, transferred_bytes=size
+            )
+            if reason := await duplicate_message(file_hash, owner.id):
+                raise ValueError(reason)
+            if not await is_live_folder(folder_id, owner.id):
+                folder_id = None  # Binned while we were downloading
 
-        document = await store_file(
-            file_path,
-            name,
-            detect_mime_type(file_path, declared_type, name),
-            file_hash,
-            size,
-            folder_id,
-            owner,
-            task_id=job_id,
-        )
+            document = await store_file(
+                file_path,
+                name,
+                detect_mime_type(file_path, declared_type, name),
+                file_hash,
+                size,
+                folder_id,
+                owner,
+                task_id=job_id,
+            )
         saved = True
         try:
             await update_job(job_id, status="completed", file_id=document["_id"])
@@ -206,7 +228,7 @@ async def upload_from_url(
     Follow it (and cancel it) under /tasks, using the job id as the task id.
     """
     url = str(request.url)
-    folder_id = None if folder_id in (None, "", "root") else folder_id
+    folder_id = parent_or_root(folder_id)
     if folder_id:
         await check_folder_ownership(folder_id, current_user.id, allow_deleted=False)
     try:

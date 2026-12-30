@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Optional
 
 from bson import ObjectId
+from fastapi import HTTPException, status
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.database import (
@@ -30,6 +31,11 @@ from app.services.transfer_manager import TransferCancelled, transfer_manager
 from app.utils.exceptions import conflict_exception, http_exception
 
 logger = logging.getLogger(__name__)
+
+MIXED_FOLDER = (
+    "This folder holds items that aren't in the bin. "
+    "Restore it, move it to the bin again, then delete it."
+)
 
 
 class StorageError(Exception):
@@ -278,10 +284,12 @@ async def delete_folder_permanently(folder: dict, owner_id: ObjectId) -> int:
         "owner_id": owner_id,
     }
     if await folder_collection.find_one({**tree, "is_deleted": {"$ne": True}}):
-        raise conflict_exception("This folder contains a restored folder. Refresh before deleting.")
+        raise conflict_exception(MIXED_FOLDER)
     files = await file_collection.find(
         {"_id": {"$in": [ObjectId(i) for i in file_ids]}, "owner_id": owner_id}
     ).to_list(None)
+    if any(not f.get("is_deleted") for f in files):
+        raise conflict_exception(MIXED_FOLDER)
     await _delete_files(files, owner_id)
     parent_id = folder.get("parent_id")
     parent_ancestors = (
@@ -319,11 +327,28 @@ async def list_bin(owner_id: ObjectId, before: Optional[datetime] = None):
 
 
 async def empty_bin(owner_id: ObjectId, before: Optional[datetime] = None) -> int:
-    """Permanently delete the bin's contents. Returns the number of files."""
+    """
+    Permanently delete the bin's contents. Returns the number of files.
+
+    Versions before 1.1 left live items inside binned folders. Those folders are
+    kept and reported at the end, so that they don't hold up everything else.
+    """
     async with owner_lock(owner_id):
         folders, files = await list_bin(owner_id, before)
-        deleted = 0
+        deleted, kept = 0, []
         for folder in folders:
-            deleted += await delete_folder_permanently(folder, owner_id)
+            try:
+                deleted += await delete_folder_permanently(folder, owner_id)
+            except HTTPException as e:
+                if e.status_code != status.HTTP_409_CONFLICT:
+                    raise
+                kept.append(folder["name"])
         await _delete_files(files, owner_id)
-        return deleted + len(files)
+    if kept:
+        names = ", ".join(f'"{name}"' for name in kept[:3])
+        more = f" and {len(kept) - 3} more" if len(kept) > 3 else ""
+        raise conflict_exception(
+            f"Everything was deleted except {names}{more}: there are items inside "
+            "that aren't in the bin. Restore, move to the bin again, then delete."
+        )
+    return deleted + len(files)

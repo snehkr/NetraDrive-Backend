@@ -31,6 +31,7 @@ from app.services.folder_service import (
     get_ancestor_folder_ids,
     is_live_folder,
     mark_sizes_dirty,
+    parent_or_root,
     refresh_sizes,
 )
 from app.services.storage_service import (
@@ -44,7 +45,8 @@ from app.services.storage_service import (
     store_file,
 )
 from app.services.streaming import stream_response
-from app.services.transfer_manager import ACTIVE_STATUSES, TransferCancelled, transfer_manager
+from app.services.transfer_manager import TransferCancelled, transfer_manager
+from app.utils.body_guard import upload_too_large
 from app.utils.exceptions import (
     conflict_exception,
     credentials_exception,
@@ -70,11 +72,6 @@ async def get_owned_file(file_id: str, user: UserInDB) -> dict:
     return file_doc
 
 
-def too_large() -> HTTPException:
-    limit = settings.max_upload_bytes / 1024**3
-    return http_exception(413, f"File size exceeds the limit of {limit:.1f} GB.")
-
-
 # Upload file
 @router.post("/upload", response_model=FileInDB)
 async def upload_file(
@@ -88,32 +85,33 @@ async def upload_file(
     current_user: UserInDB = Depends(get_current_user),
 ):
     if file.size is not None and file.size > settings.max_upload_bytes:
-        raise too_large()
+        raise upload_too_large()
 
     # Verify folder ownership if folder_id is provided
-    folder_id = None if folder_id in (None, "", "root") else folder_id
+    folder_id = parent_or_root(folder_id)
     if folder_id:
         await check_folder_ownership(folder_id, current_user.id, allow_deleted=False)
 
     task_id_str = str(task_id) if task_id else None
-    existing_task = (
-        transfer_manager.tasks.get(task_id_str) if task_id_str else None
-    )
-    if existing_task and (
-        existing_task["user_id"] != current_user.username
-        or existing_task["status"] in ACTIVE_STATUSES
-        or existing_task["status"] == "cancelled"
-    ):
-        raise conflict_exception("This upload id is already in use")
-
     name = clean_filename(file.filename)
-    # Registered before the slow parts, so that it can be cancelled in any phase
-    if existing_task:
-        transfer_id = task_id_str
-    else:
+    # Registered before the slow parts, so that it can be cancelled in any
+    # phase, and so that a second request with this id is turned away
+    known_task = transfer_manager.tasks.get(task_id_str)
+    was_completed = bool(
+        known_task
+        and known_task["user_id"] == current_user.username
+        and known_task["status"] == "completed"
+    )
+    if not known_task:
         transfer_id = transfer_manager.start_task(
             name, current_user.username, task_id_str
         )
+    elif was_completed or transfer_manager.reset_failed_task(
+        task_id_str, current_user.username, name
+    ):
+        transfer_id = task_id_str
+    else:
+        raise conflict_exception("This upload id is already in use")
     # The client's name never becomes part of a path on this machine
     file_path = os.path.join(TEMP_DIR, uuid.uuid4().hex)
 
@@ -125,7 +123,7 @@ async def upload_file(
             while chunk := await file.read(1024 * 1024):  # 1MB chunks
                 size += len(chunk)
                 if size > settings.max_upload_bytes:
-                    raise too_large()
+                    raise upload_too_large()
                 await out_file.write(chunk)
                 hash_sha256.update(chunk)
         if size == 0:
@@ -152,11 +150,8 @@ async def upload_file(
                 return FileInDB(**_public_file_doc(existing))
             raise conflict_exception(_format_duplicate(existing))
 
-        if existing_task:
-            if not transfer_manager.reset_failed_task(
-                transfer_id, current_user.username, name
-            ):
-                raise conflict_exception("This upload id is already in use")
+        if was_completed:  # And deleted since
+            raise conflict_exception("This upload id is already in use")
 
         transfer_manager.check_cancelled(transfer_id)
 
@@ -211,7 +206,7 @@ async def list_files(
     if is_starred:
         query["is_starred"] = True
     else:
-        query["folder_id"] = None if folder_id in (None, "", "root") else folder_id
+        query["folder_id"] = parent_or_root(folder_id)
     return await file_collection.find(query).to_list(None)
 
 

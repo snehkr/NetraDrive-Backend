@@ -13,6 +13,7 @@ from app.services.folder_service import (
     bin_folder,
     check_folder_ownership,
     find_folder_by_name,
+    parent_or_root,
     restore_folder,
 )
 from app.services.storage_service import delete_folder_permanently, list_bin
@@ -29,7 +30,7 @@ async def create_folder(
     folder_data: FolderCreate, current_user: UserInDB = Depends(locked_user)
 ):
     # Ensure parent folder exists and is owned by the user
-    parent_id = folder_data.parent_id or None
+    parent_id = parent_or_root(folder_data.parent_id)
     if parent_id:
         await check_folder_ownership(parent_id, current_user.id, allow_deleted=False)
 
@@ -72,7 +73,7 @@ async def list_folders(
     if is_starred:
         query["is_starred"] = True
     else:
-        query["parent_id"] = None if parent_id in (None, "", "root") else parent_id
+        query["parent_id"] = parent_or_root(parent_id)
     return await folder_collection.find(query).to_list(None)
 
 
